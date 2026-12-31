@@ -187,6 +187,13 @@ struct Batch {
 }
 
 impl Input {
+    /// A console can strip bracketed paste markers. At an approval, keep
+    /// printable keys delivered together as text, even a single shortcut
+    /// bundled with Enter. Leave Enter itself to the draft handler.
+    pub fn approval_text(&mut self, first: KeyEvent) -> Option<String> {
+        self.batch.approval_text(first)
+    }
+
     pub async fn next(&mut self) -> Option<io::Result<Event>> {
         if !cfg!(windows) {
             return Some(self.keys.next().await);
@@ -196,6 +203,34 @@ impl Input {
 }
 
 impl Batch {
+    fn approval_text(&mut self, first: KeyEvent) -> Option<String> {
+        let ch = text(&Event::Key(first)).filter(|ch| !ch.is_control())?;
+        // A reason may be typed immediately after its shortcut.
+        if matches!(crate::keys::latin(ch).unwrap_or(ch).to_ascii_lowercase(), 'r' | '/') {
+            return None;
+        }
+        let mut value = ch.to_string();
+        let mut count = 0;
+        let mut enter = false;
+        for event in &self.ready {
+            if !released(event) {
+                match text(event) {
+                    Some(c) if !c.is_control() => value.push(c),
+                    c => {
+                        enter = c == Some('\n');
+                        break;
+                    }
+                }
+            }
+            count += 1;
+        }
+        if !enter && value.len() == ch.len_utf8() {
+            return None;
+        }
+        self.ready.drain(..count);
+        Some(value)
+    }
+
     async fn next<F: Future<Output = io::Result<Event>>>(
         &mut self,
         mut read: impl FnMut() -> F,
@@ -358,6 +393,24 @@ mod tests {
                 [Event::Key(down), Event::Key(KeyEvent { kind: KeyEventKind::Release, ..down })]
             })
             .collect()
+    }
+
+    #[test]
+    fn an_unmarked_approval_burst_keeps_the_following_enter_separate() {
+        for (input, expected) in [
+            ("a\n", Some("a")),
+            ("untouched draft", Some("untouched draft")),
+            ("Rbecause", None),
+            ("ㅛ", None),
+            ("1", None),
+        ] {
+            let mut batch = Batch { ready: keys(input).into(), ..Batch::default() };
+            let Event::Key(k) = batch.ready.pop_front().unwrap() else { unreachable!() };
+            assert_eq!(batch.approval_text(k).as_deref(), expected);
+            if input.ends_with('\n') {
+                assert_eq!(text(batch.ready.front().unwrap()), Some('\n'));
+            }
+        }
     }
 
     #[test]

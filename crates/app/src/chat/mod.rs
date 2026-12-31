@@ -177,6 +177,7 @@ struct Chat<'a> {
     /// What can be approved in advance: the open list, the one that was put
     /// off, and the request that is to hold for longer.
     list: Value,
+    dismissed_reason: Option<String>,
     put_off: Value,
     longer: Option<Value>,
     offer: Option<grants::Offer>,
@@ -306,6 +307,7 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
         recent_commands: Vec::new(),
         choice: None,
         list: Value::Null,
+        dismissed_reason: None,
         put_off: Value::Null,
         longer: None,
         offer: None,
@@ -502,6 +504,15 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                         continue;
                     }
                     if c.activity.window.is_some(){c.inspector_key(k);continue;}
+                    if c.choosing() && c.offer.is_none()
+                        && let Some(choice) = &mut c.choice
+                        && choice.is_approval() && choice.reason.is_none()
+                        && let Some(s) = keys.approval_text(k)
+                    {
+                        let text = choice.draft(&s, true);
+                        c.keep(&text);
+                        continue;
+                    }
                     // Whether the key was there before anybody waited for it.
                     let (waited, from) = (asked.elapsed() < Duration::from_millis(1), c.editor.pos);
                     c.keys_shown = k.code == KeyCode::Char('?') && c.editor.buf.is_empty() && !c.choosing()
@@ -523,7 +534,12 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                     if let Some(reason) = c.choice.as_mut().and_then(|l| l.reason.as_mut()) {
                         reason.insert(&s.replace(char::is_control, " "));
                     } else if c.choosing() && (!c.approvals.is_empty() || c.offer.is_some()) {
-                        c.keep(&s);
+                        let text = if let Some(o) = &mut c.offer {
+                            o.draft(&s)
+                        } else if let Some(choice) = &mut c.choice {
+                            choice.draft(&s, true)
+                        } else { s };
+                        c.keep(&text);
                     } else {
                         c.paste(&s);
                     }
@@ -1396,6 +1412,13 @@ impl Chat<'_> {
     fn offer_choice(&mut self) {
         let approval = self.approvals.front();
         let open = approval.or(self.question.as_ref()).filter(|_| self.mode == "interactive");
+        if let Some(c) = &self.choice
+            && c.reason.is_some()
+            && !c.sent
+            && open.is_none_or(|a| a["id"] != c.id.as_str())
+        {
+            self.dismissed_reason = Some(c.id.clone());
+        }
         let Some(open) = open else {
             self.choice = None;
             return;
@@ -1437,6 +1460,7 @@ impl Chat<'_> {
             return self.choose_grants(k);
         }
         let Some(c) = &mut self.choice else { return false };
+        use choice::Input;
         let (approval, plan) = (c.is_approval(), c.is_plan());
         let command = k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         let meant = c.meant(self.last_key);
@@ -1444,22 +1468,52 @@ impl Chat<'_> {
             _ if command => return false,
             KeyCode::Esc if approval => return self.reply(Reply::Deny),
             KeyCode::Esc if plan => return self.reply(Reply::Plan("no")),
-            KeyCode::Char(ch) if plan && meant && ch.is_ascii_digit() => c.letter(ch),
-            KeyCode::Up => c.step(false),
-            KeyCode::Down | KeyCode::Tab => c.step(true),
+            KeyCode::Char(ch) if plan && meant && ch.is_ascii_digit() => {
+                c.letter(ch);
+            }
+            KeyCode::Up | KeyCode::Down | KeyCode::Tab => {
+                if c.input != Input::Draft {
+                    c.input = Input::Fresh;
+                    c.step(k.code != KeyCode::Up);
+                }
+            }
+            KeyCode::Enter if matches!(c.input, Input::Draft | Input::Pasted | Input::Saved) => {
+                c.input = Input::Saved;
+                self.print(dim(&self.t("chat.choice.saved")));
+            }
             KeyCode::Enter if meant => {
                 let r = c.rows[c.at].1.clone();
                 return self.reply(r);
             }
             KeyCode::Enter => {}
             // Commands work meanwhile; any other text answers a question.
-            KeyCode::Char('/') if meant => return false,
-            KeyCode::Char(ch) if approval && meant => c.letter(ch),
-            KeyCode::Char(ch) if approval => self.keep(&ch.to_string()),
-            KeyCode::Backspace if approval && !meant => {
-                if let Some(s) = &mut self.stash {
+            KeyCode::Char('/') if meant && matches!(c.input, Input::Fresh | Input::Saved) => return false,
+            KeyCode::Char(ch) if approval => {
+                let previous = c.at;
+                if meant && matches!(c.input, Input::Fresh | Input::Saved | Input::Pasted) && c.letter(ch) {
+                    let reply = &c.rows[c.at].1;
+                    if *reply == Reply::Explain && !ch.is_ascii_digit() {
+                        c.input = Input::Fresh;
+                        return self.reply(Reply::Explain);
+                    }
+                    if c.input != Input::Pasted || matches!(reply, Reply::Deny | Reply::DenyStop) {
+                        c.input = Input::Shortcut(ch, previous);
+                        return true;
+                    }
+                    c.at = previous;
+                }
+                let text = c.draft(&ch.to_string(), false);
+                self.keep(&text);
+            }
+            KeyCode::Backspace if approval => {
+                if let Input::Shortcut(_, previous) = c.input {
+                    c.at = previous;
+                } else if matches!(c.input, Input::Draft | Input::Pasted)
+                    && let Some(s) = &mut self.stash
+                {
                     s.pop();
                 }
+                c.input = Input::Draft;
             }
             _ => return approval,
         }

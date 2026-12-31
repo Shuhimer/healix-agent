@@ -5,6 +5,11 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Keep sentences and pasted text at approval prompts as drafts. Open the
+  denial reason immediately with R and keep it tied to the current request.
+
 ## [0.1.8] - 2026-12-31
 
 ### Added
