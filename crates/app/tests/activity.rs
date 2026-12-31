@@ -40,6 +40,13 @@ fn move_an_operator_command_from_the_inspector_and_stop_the_job() {
             && s.lines()
                 .any(|line| line.contains("proc_") && (line.contains(" · Failed") || line.contains(" · Completed")))
     });
+    // Check that the inspector still handles input after the process exits.
+    // Wait for a fresh frame with the stopped job selected before leaving.
+    t.send("\r");
+    t.wait_until("selected stopped job", |s| {
+        s.lines().any(|line| line.contains("> proc_") && (line.contains(" · Failed") || line.contains(" · Completed")))
+    });
     t.send("\x1b");
     t.wait("? keys");
+    assert!(!t.alternate());
 }
