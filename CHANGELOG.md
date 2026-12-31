@@ -64,6 +64,10 @@ versions follow [Semantic Versioning](https://semver.org/).
 - Separate session control, event handling and tool execution into smaller
   modules. Browser timelines can now be tested without a connection or a DOM.
 
+- Resume meaningful work with `healix continue`, run a prompt with `-p`,
+  import Codex profile model preferences and share file search indexes.
+  Improve command suggestions and Korean model setup errors.
+
 ### Fixed
 
 - Keep the command exit status when a reader such as `head` closes a status report or run stream early.

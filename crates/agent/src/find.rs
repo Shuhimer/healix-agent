@@ -2,7 +2,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
 
@@ -11,18 +11,41 @@ const FRESH: Duration = Duration::from_secs(5);
 const MAX: usize = 100_000;
 const LIMIT: Duration = Duration::from_secs(2);
 
-type Lists = HashMap<PathBuf, (Instant, Arc<Vec<String>>)>;
+struct Entry {
+    name: String,
+    key: String,
+}
+
+type Index = Arc<Vec<Entry>>;
+type Slot = OnceLock<(Instant, Index)>;
+type Lists = HashMap<PathBuf, Arc<Slot>>;
 static LISTS: LazyLock<Mutex<Lists>> = LazyLock::new(Default::default);
 
-/// Everything below `root` that Git would not ignore, directories with a
-/// slash at the end.
-fn list(root: &Path) -> Arc<Vec<String>> {
-    let lists = || LISTS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((t, l)) = lists().get(root)
-        && t.elapsed() < FRESH
-    {
-        return l.clone();
-    }
+fn list(root: &Path) -> Index {
+    // Share a cold walk across concurrent keystrokes and panes. Never hold
+    // the registry while waiting for a slow filesystem on another root.
+    let slot = {
+        let mut lists = LISTS.lock().unwrap_or_else(|e| e.into_inner());
+        lists.retain(|_, slot| slot.get().is_none_or(|(t, _)| t.elapsed() < FRESH));
+        if lists.len() >= 8
+            && !lists.contains_key(root)
+            && let Some(old) =
+                lists.iter().filter_map(|(path, s)| Some((s.get()?.0, path))).min().map(|(_, p)| p.clone())
+        {
+            lists.remove(&old);
+        }
+        lists.entry(root.to_owned()).or_default().clone()
+    };
+    slot.get_or_init(|| {
+        let files = scan(root);
+        (Instant::now(), Arc::new(files))
+    })
+    .1
+    .clone()
+}
+
+/// Git-visible names only. Never cache file contents or authorization.
+fn scan(root: &Path) -> Vec<Entry> {
     let start = Instant::now();
     let walk = ignore::WalkBuilder::new(root)
         .hidden(false)
@@ -35,15 +58,13 @@ fn list(root: &Path) -> Arc<Vec<String>> {
     for e in walk.flatten().skip(1) {
         let Some(p) = e.path().strip_prefix(root).ok().and_then(Path::to_str) else { continue };
         let end = if e.file_type().is_some_and(|t| t.is_dir()) { "/" } else { "" };
-        all.push(format!("{}{end}", p.replace('\\', "/")));
+        let name = format!("{}{end}", p.replace('\\', "/"));
+        let key = composed(&name).to_lowercase();
+        all.push(Entry { name, key });
         if all.len() >= MAX || start.elapsed() > LIMIT {
             break;
         }
     }
-    let all = Arc::new(all);
-    let mut lists = lists();
-    lists.retain(|_, (t, _)| t.elapsed() < FRESH);
-    lists.insert(root.into(), (Instant::now(), all.clone()));
     all
 }
 
@@ -84,16 +105,47 @@ fn rank(path: &str, query: &str) -> Option<(u8, usize)> {
 
 /// Names as they are on the disk, those that fit best first.
 pub fn find(root: &Path, query: &str, limit: usize) -> Vec<String> {
+    if limit == 0 {
+        return vec![];
+    }
     let query = composed(query).to_lowercase();
     let all = list(root);
-    let mut hits: Vec<_> = all.iter().filter_map(|p| Some((rank(&composed(p).to_lowercase(), &query)?, p))).collect();
-    hits.sort();
-    hits.into_iter().take(limit).map(|(_, p)| p.clone()).collect()
+    let mut hits: Vec<_> = all.iter().filter_map(|p| Some((rank(&p.key, &query)?, &p.name))).collect();
+    if hits.len() > limit {
+        hits.select_nth_unstable(limit);
+        hits.truncate(limit);
+    }
+    hits.sort_unstable();
+    hits.into_iter().map(|(_, p)| p.clone()).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_completions_share_one_index() {
+        let d = tempfile::tempdir().unwrap();
+        for i in 0..500 {
+            std::fs::write(d.path().join(format!("item{i:04}")), "").unwrap();
+        }
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        list(d.path())
+                    })
+                })
+                .collect();
+            let cached = list(d.path());
+            for job in jobs {
+                assert!(Arc::ptr_eq(&cached, &job.join().unwrap()));
+            }
+        });
+        assert_eq!(find(d.path(), "it", 2), ["item0000", "item0001"]);
+    }
 
     #[test]
     fn the_nearest_name_comes_first() {

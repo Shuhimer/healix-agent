@@ -961,8 +961,19 @@ fn codex(at: &Places) -> Found {
             f.leave("ChatGPT", "login");
         }
     }
-    if let Some(m) = doc["model"].as_str() {
-        f.model = Some(format!("{}/{m}", doc["model_provider"].as_str().unwrap_or("openai")));
+    // Resolve only user-selected model preferences. A profile's approval,
+    // environment and sandbox settings never become HEALIX permissions.
+    let profile = doc["profile"].as_str().and_then(|name| doc["profiles"].get(name));
+    let pref = |key: &str| profile.and_then(|p| p.get(key)).unwrap_or(&doc[key]).as_str();
+    if let Some(effort) = pref("model_reasoning_effort") {
+        if matches!(effort, "low" | "medium" | "high" | "xhigh") {
+            f.shared.insert("effortLevel".into(), json!(effort));
+        } else {
+            f.leave("model_reasoning_effort", "unused");
+        }
+    }
+    if let Some(m) = pref("model") {
+        f.model = Some(format!("{}/{m}", pref("model_provider").unwrap_or("openai")));
         default_model(&mut f);
     }
     f.texts(&at.codex, &["skills"], &["prompts"], &["AGENTS.override.md", "AGENTS.md"]);
@@ -1164,6 +1175,31 @@ mod tests {
         let env = &own["mcp"]["files"]["env"];
         assert_eq!((see(&env["API_KEY"]).as_str(), see(&env["ODD"]).as_str()), ("SECRETVALUE3", "command:rm -rf /"));
         assert_eq!((&env["MODE"], &own["mcp"]["web"]["auth_token"]), (&json!("x"), &json!("env:T")));
+    }
+
+    #[test]
+    fn codex_active_profile_imports_only_model_preferences() {
+        let h = Home::new(&[(
+            ".codex/config.toml",
+            r#"
+model = "gpt-5"
+model_reasoning_effort = "low"
+profile = "work"
+[profiles.work]
+model = "gpt-5.2"
+model_reasoning_effort = "high"
+approval_policy = "never"
+"#,
+        )]);
+        let f = h.find("codex");
+        assert_eq!(f.model.as_deref(), Some("openai/gpt-5.2"));
+        let doc = result(&[&f], false);
+        assert_eq!(doc["effortLevel"], "high");
+        assert!(!doc.to_string().contains("never"));
+        let mut existing = json!({"effortLevel":"medium","model":"other/local"});
+        apply(&mut existing, &[&f], false);
+        assert_eq!(existing["effortLevel"], "medium");
+        assert_eq!(existing["model"], "other/local");
     }
 
     #[test]

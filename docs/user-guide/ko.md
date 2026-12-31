@@ -29,6 +29,19 @@ healix run "빌드가 왜 실패하는지 알려줘"
 모든 파일은 홈 디렉터리의 `.healix` 폴더에 있습니다. 설정은
 `~/.healix/settings.json`입니다. 0.1.2까지의 파일은 처음 실행할 때 옮깁니다.
 
+터미널에서 `healix continue`, `healix -c`, `healix --continue`는 현재 폴더에서
+진행 중인 작업을 우선합니다. 최신 데몬은 이름이나 제목을 따로 정하지 않은 빈 대화를
+건너뜁니다. 이전 데몬에서는 빈 대화가 선택될 수 있습니다. 기록은 지우지 않으며
+`healix resume`에서 직접 고를 수 있습니다. `healix -p "프로젝트 설명"`은
+`healix run`과 같습니다. 대화에서 `/cost`는 `/usage`, `/models`는 `/model`을 엽니다.
+같은 이름의 사용자 명령이 우선합니다. `@` 파일 목록은 폴더별로 5초 동안 공유하므로
+새 이름이 늦게 보일 수 있습니다. 읽기 권한은 별도로 검사합니다.
+
+`healix config import --from codex --dry-run`으로 가져올 설정을 확인하세요.
+Codex 사용자 프로필의 모델, 제공자, 추론 수준을 우선합니다. low, medium, high,
+xhigh만 공통 `effortLevel`로 가져오며 기존 설정은 유지합니다. 프로필의 권한,
+환경 변수, 샌드박스 설정은 가져오지 않습니다.
+
 컴퓨터에 Claude Code, OpenCode, Pi, Codex가 있으면 `healix init`이 찾아서
 제공자, 모델, MCP 서버, 권한 규칙, 스킬 등을 가져올지 묻습니다. 가져올 내용을
 먼저 보여 주고, API 키는 복사하지 않고 있는 위치만 적습니다. 구독 로그인은 그
