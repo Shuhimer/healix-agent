@@ -564,3 +564,22 @@ fn list_sessions_filters_before_the_limit() {
     assert_eq!(list[0]["name"], "한글");
     assert_eq!(e.json(&["session", "list", "--running"]), json!([]));
 }
+
+#[test]
+fn closed_stdout_preserves_daemon_status() {
+    let e = Env::new();
+    for running in [false, true] {
+        if running {
+            e.daemon();
+        }
+        for args in [&["daemon", "status"][..], &["daemon", "status", "--json"]] {
+            let expected = e.run(args);
+            assert_eq!(expected.status.success(), running);
+            let (reader, writer) = std::io::pipe().unwrap();
+            drop(reader);
+            let out = e.cmd(args).stdout(writer).output().unwrap();
+            assert_eq!(out.status.code(), expected.status.code(), "{out:?}");
+            assert_eq!(out.stderr, expected.stderr, "{out:?}");
+        }
+    }
+}

@@ -3772,5 +3772,33 @@
     "evidence": [
       "Use a disposable shell and local scripts for twenty suspend and resume cycles, workload comparison and workspace scans."
     ]
+  },
+  {
+    "id": "A-73",
+    "title": "Preserve CLI status when the reader leaves",
+    "description": "Handle a closed stdout pipe without panicking or hiding a daemon failure.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [],
+    "acceptance": [
+      "Keep the original exit status for text and JSON reports with and without a running daemon",
+      "Keep other output errors observable"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/app/tests/sessions.rs::closed_stdout_preserves_daemon_status"
+    ],
+    "verify": [
+      "cargo xtask verify"
+    ],
+    "files": [
+      "crates/app/src/main.rs",
+      "crates/app/src/local.rs",
+      "crates/app/src/run.rs"
+    ],
+    "limitations": [],
+    "evidence": [
+      "The same probe against a closed pipe returned 1 instead of 4 before the fix."
+    ]
   }
 ]

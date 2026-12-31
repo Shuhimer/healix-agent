@@ -344,7 +344,7 @@ async fn execute(app: &App, conn: &Conn, r: &Run, prompt: &str) -> Result<i32> {
             f = feed.recv() => match f {
                 Some(Feed::Event(e)) => {
                     if r.stream {
-                        println!("{}", serde_json::to_string(&e)?);
+                        crate::report(serde_json::to_string(&e)?);
                     }
                     match e.kind.as_str() {
                         "message.assistant" => {
@@ -394,12 +394,12 @@ async fn execute(app: &App, conn: &Conn, r: &Run, prompt: &str) -> Result<i32> {
         if r.stream {
             // This CLI summary has no event sequence and is never replayed.
             summary["kind"] = json!("run.result");
-            println!("{summary}");
+            crate::report(summary);
         } else {
-            println!("{}", serde_json::to_string_pretty(&summary)?);
+            crate::report(serde_json::to_string_pretty(&summary)?);
         }
     } else if !r.stream && end["state"] == "completed" {
-        println!("{}", if std::io::stdout().is_terminal() { crate::markdown::markdown(&result, 0) } else { result });
+        crate::report(if std::io::stdout().is_terminal() { crate::markdown::markdown(&result, 0) } else { result });
     }
     if !json_out
         && !r.stream

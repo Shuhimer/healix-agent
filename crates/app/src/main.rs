@@ -31,6 +31,23 @@ use std::io::{IsTerminal, Write};
 /// 1 MiB that Windows gives the first thread.
 const STACK: usize = 8 * 1024 * 1024;
 
+// A report is observational. Closing its reader must not change the
+// command's exit status or interrupt daemon cleanup. Retain other write
+// failures until the command finishes, including buffered flush failures.
+static OUTPUT_ERROR: std::sync::OnceLock<std::io::Error> = std::sync::OnceLock::new();
+
+fn record_output(result: std::io::Result<()>) {
+    if let Err(error) = result
+        && error.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        let _ = OUTPUT_ERROR.set(error);
+    }
+}
+
+fn report(value: impl std::fmt::Display) {
+    record_output(writeln!(std::io::stdout(), "{value}"));
+}
+
 fn main() {
     let code = match std::thread::Builder::new().name("main".into()).stack_size(STACK).spawn(start) {
         // It has already said what went wrong if it panicked.
@@ -40,7 +57,13 @@ fn main() {
             exit::FAILED
         }
     };
-    let _ = std::io::stdout().flush();
+    record_output(std::io::stdout().flush());
+    if let Some(error) = OUTPUT_ERROR.get() {
+        let _ = writeln!(std::io::stderr(), "{}: {error}", view::t("said.error"));
+        if code == 0 {
+            std::process::exit(exit::FAILED);
+        }
+    }
     std::process::exit(code);
 }
 
@@ -58,7 +81,7 @@ fn start() -> i32 {
             if json {
                 let m = e.to_string();
                 let m = format!("{}{hint}", m.trim_start_matches("error: ").trim_end());
-                println!("{}", serde_json::json!({"error": view::clean(&m), "code": exit::USAGE}));
+                crate::report(serde_json::json!({"error": view::clean(&m), "code": exit::USAGE}));
                 return exit::USAGE;
             }
             if let Some(m) = help::refusal(&e) {
@@ -100,7 +123,7 @@ fn start() -> i32 {
             |x| x.0,
         );
         if json {
-            println!("{}", serde_json::json!({"error": m, "code": code}));
+            crate::report(serde_json::json!({"error": m, "code": code}));
         } else {
             let m = view::clean(&healix_core::redact::redact(&view::error(&e)));
             let _ = writeln!(std::io::stderr(), "{}: {m}", view::t("said.error"));
