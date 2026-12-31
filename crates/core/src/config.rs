@@ -171,6 +171,9 @@ pub struct UiConfig {
     pub density: Density,
     pub title: bool,
     pub notify_unfocused: bool,
+    /// Additional local function keys for non-mutating conversation views.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub shortcuts: BTreeMap<String, String>,
 }
 defaults!(UiConfig {
     on_resize: OnResize::default(),
@@ -181,6 +184,7 @@ defaults!(UiConfig {
     density: Density::Normal,
     title: true,
     notify_unfocused: false,
+    shortcuts: BTreeMap::new(),
 });
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1402,6 +1406,14 @@ impl Config {
         }
         for p in self.search.problems() {
             bad(format!("search.{p}"));
+        }
+        for (key, action) in &self.ui.shortcuts {
+            if !(1..=12).any(|n| *key == format!("F{n}"))
+                || !matches!(action.as_str(), "status" | "help" | "context" | "activity" | "history" | "steps")
+            {
+                bad(crate::i18n::screen().t("chat.invalid_shortcuts"));
+                break;
+            }
         }
         for i in self.status_line.items.iter().filter(|i| !STATUS_ITEMS.contains(&i.as_str())) {
             bad(format!("status_line.items: there is no {i:?}; use {}", STATUS_ITEMS.join(", ")));

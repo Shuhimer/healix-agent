@@ -360,6 +360,69 @@ impl Chat<'_> {
         Some(used / all * 100.0)
     }
 
+    pub(super) fn session_status(&self) {
+        let host = place(&self.kind);
+        let branch = self.bar.branch.name.clone();
+        let lang = self.app.lang;
+        let observer = self.mode != "interactive";
+        let children = self.activity.active_children();
+        self.query("session.get", json!({"session":self.id}), move |info, _| {
+            let mut s = info.clone();
+            s["host"] = json!(host);
+            s["branch"] = json!(branch);
+            let active = &s["auto_approve"];
+            let mut mode = lang.t(permission(&s).0);
+            if active.is_object() {
+                mode.push_str(&format!(" · {}", lang.auto_scope(active)));
+            }
+            if observer {
+                mode.push_str(&format!(" · {}", lang.t("chat.mode.observer")));
+            }
+            s["permission"] = mode.into();
+            s["effort"] = json!(effort(lang, info));
+            let mut out = view::fields(
+                &s,
+                &[
+                    ("name", "Session"),
+                    ("workspace", "Workspace"),
+                    ("branch", "Branch"),
+                    ("host", "Host"),
+                    ("state", "Status"),
+                    ("model", "Model"),
+                    ("effort", "Effort"),
+                    ("permission", "Permission"),
+                    ("tasks", "Tasks"),
+                    ("processes", "Processes"),
+                    ("approvals", "Approvals"),
+                    ("input_tokens", "Tokens in"),
+                    ("cached_tokens", "From cache"),
+                    ("output_tokens", "Tokens out"),
+                ],
+            );
+            if let (Some(used), Some(total)) =
+                (info["context_tokens"].as_u64(), info["context_window"].as_u64().filter(|n| *n > 0))
+            {
+                out += &format!(
+                    "\n{}  {:.0}% ({used}/{total})",
+                    lang.t("chat.context"),
+                    used as f64 * 100.0 / total as f64
+                );
+            }
+            if let Some(n) = info["changed_files"].as_u64() {
+                let count = if n >= 1000 { "1000+".into() } else { n.to_string() };
+                out += &format!("\n{}  {count} · /changes", lang.t("activity.changes"));
+            }
+            if children > 0 {
+                out += &format!("\n{}  {children} · /agents", lang.t("activity.agents"));
+            }
+            if info["cost"].is_object() {
+                out += &format!("\n{}  {}", lang.t("dash.col.cost"), healix_core::cost::display(&info["cost"], lang));
+            }
+            out += &format!("\n{}", dim(&lang.t("chat.status.more")));
+            out
+        });
+    }
+
     fn item(&self, name: &str) -> Option<String> {
         let i = &self.info;
         let n = |k: &str| i[k].as_u64().unwrap_or(0);
@@ -368,7 +431,7 @@ impl Chat<'_> {
                 if self.mode != "interactive" {
                     return None;
                 }
-                let (key, warn) = self.permission();
+                let (key, warn) = permission(&self.info);
                 let t = self.t(key);
                 let key = dim(&format!(" ({})", self.t("chat.mode_key")));
                 let t = match warn {
@@ -376,6 +439,21 @@ impl Chat<'_> {
                     false if self.plans() => cyan(&t),
                     false => dim(&t),
                 };
+                let active = &i["auto_approve"];
+                if active.is_object() {
+                    let scope = self.t(if active["minutes"].as_u64().unwrap_or(0) > 0 {
+                        "chat.auto_timed"
+                    } else if active["bound"] == true {
+                        "chat.auto_bound"
+                    } else {
+                        "chat.auto_next"
+                    });
+                    return Some(format!(
+                        "{t}{key} · {scope} · {} {}",
+                        self.t("browser.autoUses"),
+                        active["uses"].as_u64().unwrap_or(0)
+                    ));
+                }
                 format!("{t}{key}")
             }
             // What is usual needs no word.
@@ -383,7 +461,13 @@ impl Chat<'_> {
                 "idle" | "running" | "completed" => return None,
                 s => yellow(&view::clean(&self.app.lang.word("dash.state", s))),
             },
-            "model" => dim(&view::cell(&i["model"])),
+            "model" => {
+                let mut name = view::cell(&i["model"]);
+                if let Some(requested) = effort(self.app.lang, i) {
+                    name += &format!(" · {requested}");
+                }
+                dim(&name)
+            }
             "directory" => dim(&self.workspace()),
             "branch" => dim(&format!("git:{}", self.bar.branch.name.as_ref()?)),
             "context" => {
@@ -433,22 +517,11 @@ impl Chat<'_> {
         })
     }
 
-    /// Name of the permission mode, and whether it asks less than usual.
-    fn permission(&self) -> (&'static str, bool) {
-        match (self.info["permission"].as_str(), self.info["accept_edits"] == true) {
-            _ if self.plans() => ("chat.mode.plan", false),
-            (Some("read_only"), _) => ("chat.mode.read_only", false),
-            (Some("autonomous"), _) => ("chat.mode.autonomous", true),
-            (_, true) => ("chat.mode.accept_edits", true),
-            _ => ("chat.mode.ask", false),
-        }
-    }
-
     pub(super) fn footer(&self, width: usize) -> String {
         let mut items: Vec<&str> = self.bar.items.iter().map(String::as_str).collect();
         // That less is asked must not be hidden by a choice of looks, nor why
         // nothing is changed.
-        if !items.contains(&"mode") && (self.permission().1 || self.plans()) {
+        if !items.contains(&"mode") && (permission(&self.info).1 || self.plans()) {
             items.insert(0, "mode");
         }
         let mut parts: Vec<(&str, String)> = items.into_iter().filter_map(|i| Some((i, self.item(i)?))).collect();
@@ -537,6 +610,32 @@ fn set(app: &App, what: &str) -> Result<()> {
     Ok(())
 }
 
+/// A selected effort is a preference. Unsupported models and a
+/// per-request downgrade must never look like confirmed provider usage.
+fn effort(lang: healix_core::Lang, i: &Value) -> Option<String> {
+    if i["effort"].is_string() {
+        let key = if i["effort_default"].is_string() { "chat.effort_requested" } else { "chat.effort_unconfirmed" };
+        Some(lang.tf(key, &[("level", &view::cell(&i["effort"]))]))
+    } else {
+        i["effort_default"]
+            .as_str()
+            .map(|_| lang.tf("chat.effort_default", &[("level", &view::cell(&i["effort_default"]))]))
+    }
+}
+
+/// Name of the permission mode, and whether it asks less than usual.
+fn permission(info: &Value) -> (&'static str, bool) {
+    match (info["permission"].as_str(), info["accept_edits"] == true) {
+        _ if info["planning"] == true => ("chat.mode.plan", false),
+        _ if info["auto_approve"].is_object() => ("chat.mode.auto", true),
+        (Some("read_only"), _) => ("chat.mode.read_only", false),
+        (Some("autonomous"), _) => ("chat.mode.autonomous", true),
+        (Some("supervised"), _) => ("chat.mode.supervised", true),
+        (_, true) => ("chat.mode.accept_edits", true),
+        _ => ("chat.mode.ask", false),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -596,6 +695,15 @@ mod tests {
         let free = json!({"amounts": {"USD": 0.0}, "unknown": 0, "unpriced": 0, "reported": 3, "estimated": {}});
         assert_eq!(told(free), (json!(0.0), json!(0.0)));
         assert_eq!(told(Value::Null), none);
+    }
+
+    #[test]
+    fn preferences_are_not_provider_confirmation() {
+        let lang = healix_core::Lang::En;
+        assert_eq!(effort(lang, &json!({})), None);
+        assert_eq!(effort(lang, &json!({"effort_default":"medium"})).unwrap(), "default medium");
+        assert_eq!(effort(lang, &json!({"effort_default":"medium", "effort":"high"})).unwrap(), "requested high");
+        assert!(effort(lang, &json!({"effort":"low"})).unwrap().contains("support unknown"));
     }
 
     #[test]

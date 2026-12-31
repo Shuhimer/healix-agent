@@ -166,3 +166,53 @@ fn approval_keeps_the_action_risk_and_selected_choice_on_a_small_screen() {
     t.wait("cancelled by");
     assert!(!e.work().join("메모.txt").exists());
 }
+
+#[test]
+fn clarity_session_help_and_effort() {
+    let e = Env::new();
+    let t = e.tui(&[]);
+    t.wait("asks before changes");
+    t.line("/help").wait("/help all");
+    let details = t.line("/help permissions").wait("/permissions [LEVEL]");
+    assert!(details.contains("Search results") && details.contains("/permissions"), "{details}");
+    t.line("/effort high").wait("Effort: high");
+    let s = t.line("/status").wait("/status daemon · /context · /usage");
+    assert!(s.contains("mock/mock") && s.contains("high") && s.contains("asks before changes"), "{s}");
+}
+
+#[test]
+fn clarity_shortcut_keeps_an_unsent_draft() {
+    let e = Env::with("[ui.shortcuts]\nF6='status'");
+    e.daemon();
+    let t = e.tui(&[]);
+    t.wait("asks before changes");
+    t.send("unsent draft").wait("unsent draft");
+    let screen = t.send("\x1b[17~").wait("/status daemon · /context · /usage");
+    assert!(screen.contains("› unsent draft"), "{screen}");
+    assert!(e.json(&["task", "list"]).as_array().unwrap().is_empty());
+}
+
+#[test]
+fn clarity_auto_replaces_the_footer_until_revoked() {
+    let e = Env::new();
+    let t = e.tui(&[]);
+    t.wait("asks before changes");
+    t.send("\x1b[Z").wait("accepts edits");
+    let screen = t.send("\x1b[Z").wait("auto-approval (Shift+Tab) · files, next task · Uses 0");
+    assert!(!screen.contains("accepts edits (Shift+Tab)"), "{screen}");
+    t.send("\x1b[Z").wait("planning (Shift+Tab)");
+}
+
+#[test]
+fn clarity_rejects_keys_that_could_authorize_an_action() {
+    for (key, action) in [("F6", "approve"), ("Enter", "status"), ("F01", "help")] {
+        let cfg = healix_core::Config::convert_toml(
+            &format!("[ui.shortcuts]\n{key}='{action}'"),
+            std::path::Path::new("config.toml"),
+        );
+        if let Ok(value) = cfg {
+            let c: healix_core::Config = serde_json::from_value(value["healix"].clone()).unwrap();
+            assert!(!c.validate().is_empty(), "{key} {action}");
+        }
+    }
+}

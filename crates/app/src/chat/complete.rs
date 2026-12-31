@@ -46,7 +46,13 @@ impl Chat<'_> {
             return;
         }
         if word.len() == self.editor.pos && word.strip_prefix('/').is_some_and(|w| !w.contains('/')) {
-            self.menu = Menu::new(word.clone(), menu::matching(self.all_commands(), &word));
+            let mut matches = menu::matching(self.all_commands(), &word);
+            if word == "/" && !self.recent_commands.is_empty() {
+                matches.sort_by_key(|item| {
+                    self.recent_commands.iter().position(|name| *name == item.insert.trim_end()).unwrap_or(usize::MAX)
+                });
+            }
+            self.menu = Menu::new(word, matches);
         } else if let Some(part) = word.strip_prefix('@') {
             let outside = part.starts_with(['/', '~', '.']) && part.contains('/');
             if outside || !self.can("files") {

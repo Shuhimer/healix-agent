@@ -306,7 +306,17 @@ impl Chat<'_> {
                                 summary += &format!(" · {} {n}", self.t("activity.tools"));
                             }
                             if let Some(n) = self.info["changed_files"].as_u64().filter(|n| *n > 0) {
-                                summary += &format!(" · {} {n}", self.t("activity.changes"));
+                                let count = if n >= 1000 { "1000+".into() } else { n.to_string() };
+                                summary +=
+                                    &format!(" · {} {count} · /changes · /diff · /review", self.t("activity.changes"));
+                                // The preview is a bounded sample of completed diff tools,
+                                // not a claim that every working tree change was ours.
+                                for heading in self.activity.edits(id).take(3) {
+                                    summary += &format!(
+                                        "\n  {}",
+                                        healix_core::text::fit(&healix_core::redact::redact(&view::clean(heading)), 90)
+                                    );
+                                }
                             }
                             self.print(dim(&summary));
                         }

@@ -24,6 +24,7 @@ fn move_an_operator_command_from_the_inspector_and_stop_the_job() {
     t.wait("? keys");
     t.line(if cfg!(windows) { "!ping -n 61 127.0.0.1" } else { "!sleep 60" });
     t.wait("Running");
+    t.wait("Ctrl+O details");
     t.send("\x0f");
     t.wait("b background");
     t.send("b");

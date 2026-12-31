@@ -2,13 +2,12 @@
 use super::auto::{Action, METHOD};
 use super::transcript::Source;
 use super::visit::{Edit, Outcome};
-use super::{Chat, FILE, HOOKS, Msg, context, copy, keys_text, remember};
+use super::{Chat, FILE, HOOKS, Msg, context, copy, remember};
 use crate::cli::{Op, Slash};
 use crate::connect::Kind;
 use crate::ops::{self, Out};
-use crate::view::{self, bold, cyan, dim, green, red, yellow};
+use crate::view::{self, bold, dim, green, red, yellow};
 use clap::Parser;
-use healix_core::text;
 use serde_json::{Value, json};
 
 pub(super) const HELP: &[(&str, &str)] = &[
@@ -127,16 +126,9 @@ impl Chat<'_> {
         let me = self.id.clone();
         let some = |s: &str| (!s.is_empty()).then(|| s.to_string());
         match cmd {
-            "help" | "?" => {
-                let w = HELP.iter().map(|(c, _)| text::width(c)).max().unwrap_or(0);
-                let or = format!(" {} ", self.t("said.or"));
-                let t: Vec<String> = HELP
-                    .iter()
-                    .map(|(c, k)| format!("{}  {}", cyan(&text::pad(&c.replace(" or ", &or), w)), self.t(k)))
-                    .collect();
-                let (t, lang) = (t.join("\n"), self.app.lang);
-                self.print(Source::laid(t.len(), move |w| format!("{t}\n\n{}", keys_text(lang, w))));
-            }
+            "help" | "?" => self.guide(rest),
+            "status" if rest.is_empty() => self.session_status(),
+            "status" if rest == "daemon" => self.op(Op::Status),
             "exit" | "quit" | "q" => return self.leave(Outcome::Exit),
             "detach" => return self.leave(Outcome::Detached),
             "dashboard" => return self.leave(Outcome::Dashboard),
