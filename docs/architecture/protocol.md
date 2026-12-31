@@ -50,7 +50,10 @@ with `rows` and `next_cursor`. Pass a non-null cursor as `cursor` with
 `live:true` on the same instance until null. Pages hold 1–100 top-level
 summaries in ascending ID order. They omit title, description, labels and
 step, and add `agents`, the number of running descendants. They include
-attached idle sessions. Merge by ID over recent history, preserving extra
+attached idle sessions. A live row can report `controlled_by_me`, a snapshot
+of whether this client holds the lease. Missing means unknown. Use a fresh
+negative result to disable stale controls. A positive result never grants
+control. Merge by ID over recent history, preserving extra
 fields. A new ID before the cursor appears on the next refresh. Discard
 partial pages if the instance changes. Ordinary `session.list` still
 returns an array. See [ADR 82](../adr/0082-live-sessions.md).
@@ -59,7 +62,9 @@ With capability `session_pages`, call `session.list` with `{"page":true}`
 for history. Optional fields are `limit` (1–100 rows per reply, default 100),
 `all` (include archived and subagent sessions), `running` (running or waiting
 for input or approval), `cwd` (exact workspace path) and `search` (literal
-substring in name, title or ID, ASCII case insensitive). The reply contains
+substring in name, title or ID, ASCII case insensitive). Add
+`search_workspace: true` to include the workspace path in this substring
+match. Old daemons ignore this option. The reply contains
 `rows` in descending update time and ID order. Pass the opaque `next_cursor`
 string as `cursor` with the same filters until null. A short page can have a
 successor. Deduplicate IDs and discard partial history on instance change.

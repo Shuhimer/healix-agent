@@ -503,6 +503,7 @@ pre {
   margin: 10px 5px 0;
 }
 [data-part="notice"],
+[data-part="submitProgress"],
 [data-part="access"] {
   padding: 10px 22px;
   background: var(--side);

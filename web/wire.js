@@ -49,6 +49,10 @@ export class Wire {
   list() {
     return this.call("session.list");
   }
+  /** @param {string} search @param {string | undefined} cursor */
+  history(search, cursor) {
+    return this.call("session.list", { page: true, limit: 100, search, search_workspace: true, cursor });
+  }
   // Follow the live cursor independently of the recent history limit.
   async live() {
     const rows = new Map();

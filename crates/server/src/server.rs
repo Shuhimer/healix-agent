@@ -677,7 +677,7 @@ impl Server {
 
     /// Use this instance's runtime membership, independent of the history
     /// cutoff. Copy one registry at a time, before doing any SQLite work.
-    pub(crate) fn live_page(&self, after: &str, limit: usize) -> Result<Value> {
+    pub(crate) fn live_page(&self, client: &str, after: &str, limit: usize) -> Result<Value> {
         let roots = self.rt.subagents.running_roots();
         let mut ids: std::collections::BTreeSet<_> = roots.keys().cloned().collect();
         ids.extend(lock(&self.running).keys().cloned());
@@ -700,7 +700,7 @@ impl Server {
         }
         let next = (list.len() > limit).then(|| list[limit - 1].id.clone());
         list.truncate(limit);
-        let mut rows = self.session_rows(&list, true)?;
+        let mut rows = self.session_rows(&list, Some(client))?;
         for (row, info) in rows.iter_mut().zip(&list) {
             for key in ["description", "labels", "title", "step"] {
                 row.as_object_mut().unwrap().remove(key);
@@ -730,7 +730,7 @@ impl Server {
             p["all"] == true,
             p["running"] == true,
             p["cwd"].as_str(),
-            p["search"].as_str().unwrap_or_default(),
+            (p["search"].as_str().unwrap_or_default(), p["search_workspace"] == true),
         )?;
         let more = list.len() > limit;
         list.truncate(limit);
@@ -768,10 +768,10 @@ impl Server {
     }
 
     pub fn summaries(&self, list: &[SessionInfo]) -> Result<Vec<Value>> {
-        self.session_rows(list, false)
+        self.session_rows(list, None)
     }
 
-    fn session_rows(&self, list: &[SessionInfo], directory: bool) -> Result<Vec<Value>> {
+    fn session_rows(&self, list: &[SessionInfo], directory_client: Option<&str>) -> Result<Vec<Value>> {
         if list.is_empty() {
             return Ok(Vec::new());
         }
@@ -793,7 +793,7 @@ impl Server {
         }
         // A directory refresh must not read transcripts or compute the
         // current step of every session in history on each page.
-        let mut steps = if directory { HashMap::new() } else { self.step_counts(&scope)? };
+        let mut steps = if directory_client.is_some() { HashMap::new() } else { self.step_counts(&scope)? };
         let mut procs: HashMap<String, usize> = HashMap::new();
         for p in self.rt.procs.list().into_iter().filter(|p| p.running) {
             *procs.entry(p.owner).or_default() += 1;
@@ -814,7 +814,7 @@ impl Server {
                 let [active, queued, approvals] = counts.get(&s.id).copied().unwrap_or_default();
                 let a = activity.get(&s.id).cloned().unwrap_or_default();
                 let live = matches!(s.state.as_str(), "running" | "waiting_for_input" | "waiting_for_approval");
-                json!({
+                let mut row = json!({
                     "id": s.id, "name": s.label(), "named": s.name.is_some(), "title": s.title, "description": s.description,
                     "kind": s.kind, "profile": s.preset, "accept_edits": self.accepts_edits(s),
                     // For a client that does not know of planning, this is what applies.
@@ -834,7 +834,11 @@ impl Server {
                     "context_tokens": a.context_tokens, "context_window": a.context_window,
                     "input_tokens": s.input_tokens, "output_tokens": s.output_tokens, "cached_tokens": s.cached_tokens,
                     "created_at": s.created_at, "updated_at": s.updated_at,
-                })
+                });
+                if let Some(client) = directory_client {
+                    row["controlled_by_me"] = json!(leases.get(&s.id).is_some_and(|l| l.client == client && l.gone_since.is_none()));
+                }
+                row
             })
             .collect())
     }

@@ -3880,6 +3880,48 @@
     ]
   },
   {
+    "id": "A-79",
+    "title": "Recover a browser tab and page through retained history",
+    "description": "Isolate a failed attachment and retain reading context across a reconnect without replaying actions.",
+    "phase": 1,
+    "priority": "P0",
+    "dependencies": [],
+    "status": "implemented",
+    "acceptance": [
+      "Retry only the failed attachment and guard pending submissions",
+      "Preserve the visible message and unsent draft on reconnect",
+      "Keep rendering bounded while paging older messages and searching workspaces",
+      "Invalidate obsolete controls after a transient lease loss or a fresh negative live snapshot"
+    ],
+    "tests": [
+      "crates/server/tests/sessions.rs::one_controller_many_observers",
+      "crates/server/tests/sessions.rs::history_pages_filter_before_limiting_and_include_old_sessions",
+      "scripts/web-browser.cjs",
+      "scripts/web-feed.mjs"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "node --test scripts/web-feed.mjs",
+      "node scripts/web-browser.cjs target/debug/healix",
+      "node sdk/generate.mjs --check"
+    ],
+    "files": [
+      "web/app.js",
+      "web/feed.js",
+      "web/wire.js",
+      "web/index.html",
+      "crates/server/src/server.rs",
+      "crates/agent/src/session.rs",
+      "crates/client/src/proto.rs"
+    ],
+    "limitations": [
+      "Older daemons can omit live lease hints and workspace matching. Earlier messages are subject to event retention. No real provider was contacted."
+    ],
+    "evidence": [
+      "Linux Chromium with mock data reproduced a failed reattach, a jump from scrollTop 1440 to 10918 and missing slow submission feedback. The fixture checks retry, paging, draft retention and scroll restoration by message."
+    ]
+  },
+  {
     "id": "A-77",
     "title": "Restore terminal job control and accurate session displays",
     "description": "Restore terminal job control and accurate session displays.",

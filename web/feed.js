@@ -19,7 +19,8 @@ export function timeline({ t, budget, evict = () => {} }) {
     tools.clear();
     stream = null;
   }
-  function add(row) {
+  function add(row, seq) {
+    if (seq) row.seq = seq;
     records.push(row);
     trim();
     return row;
@@ -33,23 +34,24 @@ export function timeline({ t, budget, evict = () => {} }) {
       evict(gone);
     }
   }
-  function push(kind, p) {
+  function push(kind, p, seq) {
     switch (kind) {
       case "message.user":
         stream = null;
-        add({ kind: "user", text: p.text });
+        add({ kind: "user", text: p.text }, seq);
         break;
       case "message.delta":
-        stream ??= add({ kind: "assistant", text: "" });
+        stream ??= add({ kind: "assistant", text: "" }, seq);
         stream.text += p.text || "";
         stream.changed = true;
         break;
       case "message.assistant":
         if (stream) {
           stream.text = p.text;
+          if (seq) stream.seq = seq;
           stream.changed = true;
           stream = null;
-        } else if (p.text) add({ kind: "assistant", text: p.text });
+        } else if (p.text) add({ kind: "assistant", text: p.text }, seq);
         break;
       case "message.reset":
         if (stream) {
@@ -58,12 +60,12 @@ export function timeline({ t, budget, evict = () => {} }) {
         }
         break;
       case "tool.started":
-        tools.set(p.call_id, add({ kind: "tool", title: p.summary || p.tool, call: p.call_id, text: "" }));
+        tools.set(p.call_id, add({ kind: "tool", title: p.summary || p.tool, call: p.call_id, text: "" }, seq));
         break;
       case "tool.output":
       case "tool.completed":
       case "tool.failed": {
-        const item = tools.get(p.call_id) ?? add({ kind: "tool", title: p.tool || p.call_id, call: p.call_id, text: "" });
+        const item = tools.get(p.call_id) ?? add({ kind: "tool", title: p.tool || p.call_id, call: p.call_id, text: "" }, seq);
         if (p.replace || p.program_output) {
           item.text = p.replace ? p.chunk : p.preview;
           delete item.pipes;
@@ -84,10 +86,10 @@ export function timeline({ t, budget, evict = () => {} }) {
         break;
       }
       case "shell.completed":
-        add({kind:"tool",title:"! "+p.command,text:p.text,done:true,failed:!p.ok});
+        add({kind:"tool",title:"! "+p.command,text:p.text,done:true,failed:!p.ok}, seq);
         break;
       case "task.failed":
-        add({ kind: "failure", text: p.error || t("failed") });
+        add({ kind: "failure", text: p.error || t("failed") }, seq);
         break;
     }
   }
