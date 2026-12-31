@@ -1142,12 +1142,17 @@ may provide no thinking signal or duration.
 
 For a controllable running item press x and confirm with y. This does
 not interrupt the whole session. Existing background processes are
-inspectable. A running command cannot be moved to the background.
+inspectable. When **b** is offered, move a running command to the background without restarting it.
 On supported approvals you can decline once, stop after declining,
 or explain the refusal and continue. An explanation grants no permission.
 
+The chat shows elapsed time for live children even when the parent has
+finished. A clipped preview without a reliable line count says that output
+was omitted. Styled replies show italics and display link destinations
+beside their labels. Fenced code and monochrome output keep the source.
+
 Use `/theme light`, `/theme dark`, `/theme mono` or `/theme auto`.
-Use `/title off` to keep your terminal title. Restore it with `/title on`.
+The title includes the last workspace folder name. Use `/title off` to keep your terminal title. Restore it with `/title on`.
 The interface now follows the system locale. Set `healix.language.interface`
 to `en` or `ko` to keep a particular language. This does not change the
 language requested from the model.
@@ -1188,7 +1193,8 @@ omit summaries. The setting does not request private reasoning.
 ### Terminal job control, code and request overhead
 
 In an interactive Unix shell, Ctrl+Z suspends the foreground client of a
-local daemon. Use `fg` to return. Work on the server can continue. Finish
+local daemon, including the npm launcher. Use `jobs` to check and `fg` to return.
+A session leader such as a login shell cannot suspend itself. Work on the server can continue. Finish
 pending decisions first. Temporary approval ends on suspension. The draft
 and the activity view stay in memory. Standalone mode and Windows do not
 offer this operation.

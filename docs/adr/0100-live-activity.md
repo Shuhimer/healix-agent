@@ -40,7 +40,12 @@ authorize a mutation.
 
 ## Defaults and rollback
 
-Use fixed translated terminal titles with no prompt, path or command.
+Fixed state labels alone made tabs for different repositories indistinguishable.
+Append only a sanitized workspace basename to the translated state. Strip
+controls and direction overrides, redact known secrets and limit the label
+to 64 characters and 32 columns. Never include parent directories, session
+names, prompts or commands. A basename can itself identify a project, so
+retain the title opt-out and restore the previous title on exit.
 An unfocused bell needs explicit opt-in and a terminal focus event.
 The interface language follows the locale unless explicitly set.
 Turn off titles or choose monochrome independently. Roll back the activity
