@@ -1493,7 +1493,14 @@ fn an_answer_is_copied_as_it_was_written() {
     t.line("/copy");
     t.wait("There is no answer yet");
     t.line("first");
-    t.wait("Just *plain*");
+    // Check the displayed form here and the original Markdown in both
+    // clipboard transports below.
+    if std::env::var_os("NO_COLOR").is_some() {
+        t.wait("Just *plain*  text.");
+    } else {
+        t.wait("Just plain  text.");
+        assert!(t.has_written("\x1b[3mplain"));
+    }
     t.line("second");
     t.wait("print(1)");
     t.send("\x04");

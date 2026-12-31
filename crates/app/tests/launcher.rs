@@ -193,8 +193,14 @@ fn npm_job_stops_and_resumes_with_its_client() {
         let before = t.written_count("Stopped");
         t.send("\x1a");
         t.wait_until("launcher stopped", |_| t.written_count("Stopped") > before);
+        // Bash on macOS spells SIGSTOP as "Suspended (signal): 17" in jobs -l.
+        let suspended = t.written_count("Suspended (signal): 17");
+        let node = t.written_count("node \"$LAUNCHER\"");
         t.line("jobs -l");
-        t.wait_until("shell reports stopped launcher", |_| t.written_count("Stopped") > before + 1);
+        t.wait_until("shell reports stopped launcher", |_| {
+            (t.written_count("Stopped") > before + 1 || t.written_count("Suspended (signal): 17") > suspended)
+                && t.written_count("node \"$LAUNCHER\"") > node
+        });
         let drafts = t.written_count("draft-content");
         t.line("fg");
         t.wait_until("draft restored", |_| t.written_count("draft-content") > drafts);

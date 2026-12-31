@@ -72,7 +72,7 @@ def check(binary, suspend, npm):
                         term.expect_exact(b"Stopped")
                         term.expect_exact(b"shell> ")
                         term.sendline(b"jobs -l")
-                        term.expect(rb"\]\+?\s+(\d+)\s+Stopped")
+                        term.expect(rb"\]\+?\s+(\d+)\s+(?:Stopped|Suspended \(signal\): 17)")
                         group = term.match.group(1)
                         term.expect_exact(b"shell> ")
                         if npm:
