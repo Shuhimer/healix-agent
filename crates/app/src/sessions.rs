@@ -53,7 +53,10 @@ impl Query {
                 .take(self.limit.unwrap_or(usize::MAX))
                 .collect());
         }
-        let params = json!({"page":true,"all":self.all,"search":self.search,"cwd":self.cwd,"running":self.running});
+        let mut params = json!({"page":true,"all":self.all,"search":self.search,"cwd":self.cwd,"running":self.running});
+        if keep.is_some() && !self.running {
+            params["continuation"] = json!(true);
+        }
         self.pages(link, params, keep).await
     }
 

@@ -76,8 +76,8 @@ fn start() -> i32 {
     let cli = match parse(&args, json) {
         Ok(c) => c,
         Err(e) if !e.use_stderr() => e.exit(),
-        Err(e) => {
-            let hint = help::hint(&e, &args).map(|h| format!("\n\n{h}")).unwrap_or_default();
+        Err(mut e) => {
+            let hint = help::hint(&mut e, &args).map(|h| format!("\n\n{h}")).unwrap_or_default();
             if json {
                 let m = e.to_string();
                 let m = format!("{}{hint}", m.trim_start_matches("error: ").trim_end());
@@ -235,11 +235,15 @@ async fn dispatch(cli: Cli) -> Result<i32> {
     if !matches!(cli.cmd, Some(Cmd::Daemon { cmd: cli::DaemonCmd::Run { .. } })) && app.global.verbose > 0 {
         logging(&app, true, false)?;
     }
-    let starts = matches!(cli.cmd, None | Some(Cmd::Run(_)));
+    let starts = matches!(cli.cmd, None | Some(Cmd::Run(_) | Cmd::Continue));
     let app = if starts { init::first(app).await? } else { app };
     match cli.cmd {
         None => update::around(&app, false, run::interactive(&app, cli.start)).await,
         Some(Cmd::Run(r)) => run::run(&app, r).await,
+        Some(Cmd::Continue) => {
+            let start = cli::Start { r#continue: true, ..cli.start };
+            update::around(&app, false, run::interactive(&app, start)).await
+        }
         Some(Cmd::Resume { session }) => {
             let start = cli::Start { resume: Some(session), ..cli.start };
             update::around(&app, false, run::interactive(&app, start)).await

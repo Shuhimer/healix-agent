@@ -66,6 +66,11 @@ successor. Deduplicate IDs and discard partial history on instance change.
 Changes during paging can move sessions ahead of the cursor. Refresh to see
 them. Use the live directory separately. See [ADR 87](../adr/0087-session-pages.md).
 
+With `page: true`, the optional `continuation: true` asks for a `has_work`
+boolean in each row. It means at least one task or message is recorded,
+including completed work. The server reads only the indexes. Older servers
+can omit the field. Treat absence as unknown. This flag never hides history.
+
 With capability `snapshot.task_pages`, request `daemon.snapshot` with
 `{"tasks":5000,"task_summaries":true}`. The first page contains up to 1,000
 task summaries, with live tasks first, then newest creation time and ID first.

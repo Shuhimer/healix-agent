@@ -16,14 +16,28 @@ use std::time::Duration;
 
 /// The latest session of this very directory, never an unrelated one.
 async fn latest(conn: &Conn) -> Result<Option<String>> {
-    let query = crate::sessions::Query { limit: Some(1), ..Default::default() };
-    let ours = query
-        .matching(
-            &conn.link,
-            Some(|x| x["kind"] == "chat" && x["workspace"].as_str().is_some_and(chat::history::is_here)),
-        )
-        .await?;
-    Ok(ours.first().and_then(|x| x["id"].as_str().map(String::from)))
+    // The existing running filter can skip long stretches of idle history.
+    // Never fall back to an unrelated directory, even for a named session.
+    for running in [true, false] {
+        let query = crate::sessions::Query { limit: Some(1), running, ..Default::default() };
+        let ours = query.matching(&conn.link, Some(continuation_candidate)).await?;
+        if let Some(id) = ours.first().and_then(|x| x["id"].as_str()) {
+            return Ok(Some(id.into()));
+        }
+    }
+    Ok(None)
+}
+
+fn continuation_candidate(row: &Value) -> bool {
+    if row["kind"] != "chat" || !row["workspace"].as_str().is_some_and(chat::history::is_here) {
+        return false;
+    }
+    // Older servers omit has_work. Retain possible conversations rather
+    // than guessing from titles or token counts and losing a valid session.
+    row["has_work"] != false
+        || row["named"] == true
+        || row["title"].as_str().is_some_and(|t| !t.trim().is_empty())
+        || matches!(row["state"].as_str(), Some("running" | "waiting_for_input" | "waiting_for_approval"))
 }
 /// A session to go on with, also one that was archived.
 async fn named(conn: &Conn, name: &str) -> Result<Option<String>> {

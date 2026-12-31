@@ -91,8 +91,8 @@ pub fn conflict(c: &Command, (option, other): crate::cli::Conflict) -> clap::Err
 }
 
 /// For a prompt that was given without a command, as other agents take it.
-pub fn hint(e: &clap::Error, args: &[std::ffi::OsString]) -> Option<String> {
-    if e.kind() != ErrorKind::InvalidSubcommand || e.get(ContextKind::SuggestedSubcommand).is_some() {
+pub fn hint(e: &mut clap::Error, args: &[std::ffi::OsString]) -> Option<String> {
+    if e.kind() != ErrorKind::InvalidSubcommand {
         return None;
     }
     // Of a command that exists, a part is unknown.
@@ -100,7 +100,25 @@ pub fn hint(e: &clap::Error, args: &[std::ffi::OsString]) -> Option<String> {
     if known.is_ok_and(|m| m.subcommand_name().is_some()) {
         return None;
     }
-    Some(view::tf("err.cli.prompt", &[("program", healix_core::brand::BIN_NAME)]))
+    // A familiar command in the wrong place is not a prompt or a typo.
+    let program = healix_core::brand::BIN_NAME;
+    if let Some(ContextValue::String(word)) = e.get(ContextKind::InvalidSubcommand) {
+        let target = match word.as_str() {
+            "cost" => Some("usage"),
+            "sessions" => Some("session list"),
+            "models" => Some("model list"),
+            "permissions" => {
+                e.remove(ContextKind::SuggestedSubcommand);
+                return Some(view::t("err.cli.permissions"));
+            }
+            _ => None,
+        };
+        if let Some(target) = target {
+            e.remove(ContextKind::SuggestedSubcommand);
+            return Some(format!("{} `{program} {target}`", view::t("activity.try")));
+        }
+    }
+    e.get(ContextKind::SuggestedSubcommand).is_none().then(|| view::tf("err.cli.prompt", &[("program", program)]))
 }
 
 // Keep validation in clap. A range violation can have a string source

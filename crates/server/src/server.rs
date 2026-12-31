@@ -735,6 +735,19 @@ impl Server {
         let more = list.len() > limit;
         list.truncate(limit);
         let mut rows = self.summaries(&list)?;
+        if p["continuation"] == true && !rows.is_empty() {
+            // Two indexed existence checks per row. Do not open transcript
+            // files or load prompt text just to skip abandoned blank chats.
+            let scope = serde_json::to_string(&list.iter().map(|s| &s.id).collect::<Vec<_>>())?;
+            let sql = "SELECT page.value AS id FROM json_each(?1) page
+                       WHERE EXISTS (SELECT 1 FROM agent_tasks WHERE session_id=page.value)
+                          OR EXISTS (SELECT 1 FROM messages WHERE session_id=page.value)";
+            let used = self.rt.db.rows(sql, [&scope])?;
+            let ids: HashSet<_> = used.iter().filter_map(|r| r["id"].as_str()).collect();
+            for (row, s) in rows.iter_mut().zip(&list) {
+                row["has_work"] = json!(ids.contains(s.id.as_str()));
+            }
+        }
         // Leave room for the envelope. A page of long descriptions can
         // exhaust the frame budget before the row count is reached.
         let mut bytes = 0;

@@ -318,3 +318,14 @@ fn prepared_shortcut_is_not_consent_and_applies_once() {
     t.line("/permissions normal").wait("Auto-approval off");
     t.send("\x1b[Z").wait_until("next activation", |s| s.contains("[AUTO 0]") && scope()["reject"] == false);
 }
+
+#[test]
+fn continuity_prefers_running_work_over_a_newer_finished_chat() {
+    let e = Env::new();
+    work(&e);
+    e.ok(&["run", "hello"]);
+    let t = e.tui(&["-c"]);
+    let s = t.wait("/help lists commands");
+    assert!(s.contains("local/active"), "{s}");
+    std::fs::write(e.dir.path().join("ready"), "").unwrap();
+}

@@ -2938,3 +2938,4 @@
 "browser.effortDefault" = "기본값"
 "browser.effortHint" = "높은 단계일수록 비용과 시간이 늘어날 수 있습니다."
 "browser.effortDormant" = "현재 모델은 지원 여부를 알 수 없거나 지원하지 않습니다. 선택한 값은 지원 모델에 적용됩니다."
+"err.cli.permissions" = "대화 화면에서 `/permissions`를 입력하세요."

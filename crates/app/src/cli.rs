@@ -156,8 +156,10 @@ impl Cli {
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
     /// Run one prompt and print the result
-    #[command(visible_alias = "exec")]
+    #[command(visible_alias = "exec", short_flag = 'p')]
     Run(Run),
+    /// Continue the latest session of this directory
+    Continue,
     /// Continue an earlier session; without a name, choose, rename, copy or delete in a list
     Resume { session: Option<String> },
     /// Connect to a session and follow it live
