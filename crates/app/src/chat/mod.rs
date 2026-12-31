@@ -504,6 +504,15 @@ pub async fn run(app: &App, conn: &Conn, session: &str, entry: &Entry, drafts: &
                         continue;
                     }
                     if c.activity.window.is_some(){c.inspector_key(k);continue;}
+                    if c.choosing() && c.offer.is_none()
+                        && let Some(choice) = &mut c.choice
+                        && choice.is_approval() && choice.reason.is_none()
+                        && let Some(s) = keys.approval_text(k)
+                    {
+                        let text = choice.draft(&s, true);
+                        c.keep(&text);
+                        continue;
+                    }
                     // Whether the key was there before anybody waited for it.
                     let (waited, from) = (asked.elapsed() < Duration::from_millis(1), c.editor.pos);
                     c.keys_shown = k.code == KeyCode::Char('?') && c.editor.buf.is_empty() && !c.choosing()
