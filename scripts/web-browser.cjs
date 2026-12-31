@@ -683,6 +683,17 @@ async function exercise() {
     assert.match(summary, /R[0-5]/);
     const beforeReconnect = await page.evaluate(() => window.subscriptions);
     const counts = await page.evaluate(() => [window.submits, window.decisions]);
+    // Typing into the composer must never activate a decision button.
+    for (const line of ["please use another name", "Ruse another name", "ㅛㅁ 다른 이름"]) {
+      await promptBox.fill("");
+      await promptBox.pressSequentially(line, { delay: 15 });
+      await promptBox.press("Enter");
+      assert.equal(await promptBox.inputValue(), line);
+      assert.deepEqual(await page.evaluate(() => [window.submits, window.decisions]), counts);
+      assert.ok(await deny.isVisible());
+    }
+    await promptBox.fill("");
+    console.log("Typing at a pending web approval kept the draft without a decision.");
     // Capture the disconnected state in the actual close event, before
     // automatic reconnection can race later Playwright calls.
     const disconnected = await page.evaluate(() => new Promise(resolve => {

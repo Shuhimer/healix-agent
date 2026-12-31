@@ -46,7 +46,19 @@ impl Arm {
     }
 }
 
+/// Once a line has become text, no pause can turn its suffix into a shortcut.
+#[derive(Default, PartialEq)]
+pub(super) enum Input {
+    #[default]
+    Fresh,
+    Shortcut(char, usize),
+    Draft,
+    Pasted,
+    Saved,
+}
+
 pub struct Choice {
+    pub(super) input: Input,
     /// Of the approval or question.
     pub id: String,
     pub rows: Vec<(String, Reply)>,
@@ -61,7 +73,7 @@ pub struct Choice {
 impl Choice {
     pub(super) fn of(id: &Value, rows: Vec<(String, Reply)>) -> Self {
         let id = id.as_str().unwrap_or("").to_string();
-        Self { id, rows, at: 0, arm: Arm::default(), sent: false, reason: None }
+        Self { id, rows, input: Input::Fresh, at: 0, arm: Arm::default(), sent: false, reason: None }
     }
     pub fn approval(a: &Value, t: impl Fn(&str) -> String) -> Self {
         let mut rows = vec![(t("chat.choice.once"), Reply::Approve)];
@@ -108,7 +120,7 @@ impl Choice {
         self.at = if down { (self.at + 1) % n } else { (self.at + n - 1) % n };
     }
     /// A letter or number moves to its row; Enter still has to follow.
-    pub fn letter(&mut self, c: char) {
+    pub fn letter(&mut self, c: char) -> bool {
         let to = |r: Reply| self.rows.iter().position(|x| x.1 == r);
         // The same keys while a Korean keyboard layout is active.
         let at = match latin(c).unwrap_or(c).to_ascii_lowercase() {
@@ -121,6 +133,18 @@ impl Choice {
             c => c.to_digit(10).and_then(|n| (n as usize).checked_sub(1)).filter(|n| *n < self.rows.len()),
         };
         self.at = at.unwrap_or(self.at);
+        at.is_some()
+    }
+
+    pub(super) fn draft(&mut self, text: &str, paste: bool) -> String {
+        let mut saved = String::new();
+        if let Input::Shortcut(ch, previous) = self.input {
+            self.at = previous;
+            saved.push(ch);
+        }
+        self.input = if paste && self.input != Input::Draft { Input::Pasted } else { Input::Draft };
+        saved.push_str(text);
+        saved
     }
     /// Keep the selected action visible, including the full scope of
     /// permission. A clipped "yes" could mean something very different.

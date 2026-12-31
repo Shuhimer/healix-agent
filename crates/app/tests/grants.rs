@@ -279,3 +279,25 @@ fn what_a_command_is_given_beside_its_words_is_shown() {
     assert_eq!(s.matches("│ env.PATH = /odd/place:/usr/bin:/bin").count(), 2, "with the list and with the row: {s}");
     assert!(s.contains("policy: sets environment variables") && s.contains("the agent says: policy: harmless"), "{s}");
 }
+
+#[test]
+fn longer_approval_does_not_accept_a_sentence() {
+    let e = env(work(), "");
+    let t = open(&e);
+    t.wait("›");
+    t.line("begin");
+    t.wait("Approve in advance?");
+    pause();
+    t.line("please use another name");
+    t.wait("Saved as draft");
+    assert!(t.screen().contains("Approve in advance?"));
+    assert!(!e.work().join("a.txt").exists());
+    t.send("\x1b");
+    t.wait("Yes, for longer");
+    pause();
+    t.send("l\r").wait("Enter approves · Esc back");
+    pause();
+    t.line("suggest a different file");
+    t.wait_until("still asking", |s| s.matches("Saved as draft").count() >= 2 && s.contains("Enter approves"));
+    assert!(!e.work().join("a.txt").exists());
+}
