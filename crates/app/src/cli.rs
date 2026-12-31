@@ -1065,10 +1065,22 @@ pub enum SessionCmd {
     /// Files the agent changed, compared with before
     Changes {
         session: String,
+        /// Only the latest prompt that changed files
+        #[arg(long)]
+        latest: bool,
+        /// Review one file from that prompt by workspace-relative path
+        #[arg(long)]
+        file: Option<String>,
     },
     /// Take back the file changes of the latest prompt that made any
     Undo {
         session: String,
+        /// Undo just this file from that prompt, preserving other edits
+        #[arg(long, conflicts_with_all = ["force", "leave_files"])]
+        file: Option<String>,
+        /// Confirm this file without prompting
+        #[arg(long, requires = "file")]
+        yes: bool,
         /// Also if that discards changes made outside the agent's file tools; redo brings them back
         #[arg(long)]
         force: bool,

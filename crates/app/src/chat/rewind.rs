@@ -132,6 +132,21 @@ async fn sure(
     }
 }
 
+pub async fn one_file(app: &App, conn: &Conn, session: &str, path: &str) {
+    let t = |k: &str| app.lang.t(k);
+    let answer = crate::ops::undo_file(&conn.link, session, path, |diff, title| {
+        say(diff);
+        let mut options = vec![Item::new(t("undo.no"), ""), Item::new(t("undo.file_yes"), "")];
+        Ok(wait(|| choose("", title, &t("init.keys"), &mut options))? == Picked::These(vec![1]))
+    })
+    .await;
+    match answer {
+        Ok(Some(v)) => say(format!("{}\n{}", green(&t("chat.undone")), crate::ops::undone(&v))),
+        Ok(None) => say(dim(&t("undo.kept"))),
+        Err(e) => warn(red(&view::clean(&view::error(&e)))),
+    }
+}
+
 /// `/undo` and `/redo` that were refused with a question.
 pub async fn again(app: &App, conn: &Conn, session: &str, method: &str, e: &RpcError) {
     match sure(app, conn, method, json!({"session": session}), Some(e.clone())).await {

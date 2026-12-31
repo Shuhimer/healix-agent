@@ -1086,3 +1086,68 @@ async fn logins_to_servers_are_recorded_and_end_with_their_session() {
     }
     s.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_reviewed_file_is_undone_alone_and_only_while_current() {
+    let script = json!([
+        {"when": "both", "step": 0, "tool_calls": [
+            call("write", json!({"path": "a b.txt", "content": "one\n"})),
+            call("write", json!({"path": "other.txt", "content": "two\n"}))]},
+        {"when": "both", "step": 1, "tool_calls": [
+            call("edit", json!({"path": "a b.txt", "old": "one", "new": "three"}))]},
+        {"when": "", "text": "done"}
+    ]);
+    let h = Host::new(script, |c| c.policy.profile = Profile::Autonomous);
+    let s = h.start(Mode::Daemon).await;
+    let l = link(&s, "me", Role::Operator).await;
+    let ses = id(&act(&l, "session.create", json!({"cwd": h.a(), "permission": "autonomous"})).await);
+    let me = json!({"session": ses});
+    let t = act(&l, "task.submit", json!({"session": ses, "prompt": "both"})).await;
+    until(&l, &id(&t), &["completed"]).await;
+    let a = h.a().join("a b.txt");
+    let b = h.a().join("other.txt");
+    assert_eq!(std::fs::read(&a).unwrap(), b"three\n");
+    let v = get(&l, "session.file_changes", me.clone()).await;
+    assert_eq!(v.as_array().unwrap().len(), 2, "{v}");
+    assert_eq!(v[0]["relative"], "a b.txt");
+    assert_eq!(v[0]["can_undo"], true);
+    assert!(v[0]["diff"].as_str().unwrap().contains("+three"));
+    let p = |f: &Value| json!({"session": ses, "file_id": f["file_id"], "last": f["last"]});
+    let observer = link(&s, "watcher", Role::Observer).await;
+    assert!(observer.act("session.undo_file", p(&v[0])).await.is_err());
+    assert!(l.act("session.undo_file", me.clone()).await.is_err());
+    let mut stale = p(&v[0]);
+    stale["last"] = json!(-1);
+    assert!(l.act("session.undo_file", stale).await.is_err());
+    std::fs::write(&b, "user changes").unwrap();
+    let mut force = p(&v[1]);
+    force["discard"] = json!(true);
+    assert!(l.act("session.undo_file", force).await.is_err());
+    assert!(l.act("session.undo_file", p(&v[1])).await.is_err());
+    let u = act(&l, "session.undo_file", p(&v[0])).await;
+    assert_eq!(u["files"], json!([v[0]["path"]]));
+    assert!(!a.exists());
+    assert_eq!(std::fs::read(&b).unwrap(), b"user changes");
+    let now = get(&l, "session.file_changes", me.clone()).await;
+    assert_eq!(now.as_array().unwrap().len(), 1);
+    assert_eq!(now[0]["can_undo"], false);
+    assert!(l.act("session.undo_file", p(&v[0])).await.is_err());
+    act(&l, "session.redo", me).await;
+    assert_eq!(std::fs::read(&a).unwrap(), b"three\n");
+    assert_eq!(std::fs::read(&b).unwrap(), b"user changes");
+
+    // Undo two files separately. A single redo restores only the second.
+    std::fs::write(&b, "two\n").unwrap();
+    for _ in 0..2 {
+        let review = get(&l, "session.file_changes", json!({"session":ses})).await;
+        act(&l, "session.undo_file", p(&review[0])).await;
+    }
+    assert!(!a.exists() && !b.exists());
+    act(&l, "session.redo", json!({"session": ses})).await;
+    assert!(!a.exists() && b.exists());
+    let review = get(&l, "session.file_changes", json!({"session":ses})).await;
+    act(&l, "session.update", json!({"session":ses, "permission":"read_only"})).await;
+    assert!(l.act("session.undo_file", p(&review[0])).await.is_err());
+    assert!(b.exists());
+    s.shutdown().await;
+}

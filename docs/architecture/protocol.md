@@ -30,7 +30,7 @@ on older servers and for sessions that do not need inference.
 | Group | Methods |
 | --- | --- |
 | daemon | `info`, `health`, `snapshot`, `logs`, `stop`, `retire` |
-| session | `list`, `get`, `create`, `update`, `attach`, `detach`, `control`, `release`, `pause`, `resume`, `stop`, `restart`, `interrupt`, `fork`, `handoff`, `compact`, `summary`, `summarize`, `context`, `history`, `export`, `archive`, `restore`, `delete`, `profiles`, `changes`, `undo`, `redo`, `points`, `rewind`, `shell` |
+| session | `list`, `get`, `create`, `update`, `attach`, `detach`, `control`, `release`, `pause`, `resume`, `stop`, `restart`, `interrupt`, `fork`, `handoff`, `compact`, `summary`, `summarize`, `context`, `history`, `export`, `archive`, `restore`, `delete`, `profiles`, `changes`, `file_changes`, `undo`, `undo_file`, `redo`, `points`, `rewind`, `shell` |
 | command | `list`, `expand`: prompts that people wrote as commands |
 | mcp | `list`, `test`, `decide` |
 | hooks | `list`, `decide` |
@@ -197,6 +197,19 @@ any. `session.redo` brings back what was discarded. With `data.reason` =
 `unsettled` an earlier going back was interrupted and the files cannot be put back
 yet (`data.why`); no task starts in the session until then. `session.leave_files`
 ends that and leaves the files as they are.
+
+With capability `session.undo_file`, read `session.file_changes` with `session`
+to review workspace files from the latest prompt with outstanding file
+changes. Keep `session.changes` for the cumulative difference. Each eligible
+entry includes `path`, `relative`, `state`, a redacted `diff`, `changed_since`,
+`can_undo`, a numeric `file_id` and the newest message `last`. Only offer undo
+for a true `can_undo`. After explicit confirmation, send `session.undo_file`
+with `session`, `file_id`, `last` and a fresh `request_id`. Never retry by
+falling back to `session.undo`. Only the identified file's changes within
+that prompt can go back. The server checks control, the workspace, the
+message cursor, the file record, and current bytes. Outside edits cannot be
+discarded this way. Refresh the review after each action. `session.redo`
+restores just the most recent undo batch.
 
 With capability `session.guarded_update`, a session picker sends `session.update`
 with the full session ID and an `expected_mode` object. Copy `model`, `permission`,

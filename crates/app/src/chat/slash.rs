@@ -19,8 +19,8 @@ pub(super) const HELP: &[(&str, &str)] = &[
     ("/clear", "chat.help.clear"),
     ("/resume, /history", "chat.help.resume"),
     ("/compact [FOCUS]", "chat.help.compact"),
-    ("/diff", "chat.help.diff"),
-    ("/undo", "chat.help.undo"),
+    ("/diff [PATH]", "chat.help.diff"),
+    ("/undo [PATH]", "chat.help.undo"),
     ("/redo", "chat.help.redo"),
     ("/rewind", "chat.help.rewind"),
     ("/plan [TEXT]", "chat.help.plan"),
@@ -369,6 +369,22 @@ impl Chat<'_> {
                         "redo" => self.call("session.redo", me, show),
                         _ => self.query("session.changes", me, |v, _| ops::changes(v, 400)),
                     }
+                }
+            }
+            "diff" => {
+                if self.need("session.undo_file") {
+                    self.op(Op::Session {
+                        cmd: crate::cli::SessionCmd::Changes { session: me, latest: true, file: Some(rest.into()) },
+                    });
+                }
+            }
+            "undo" => {
+                if self.need("session.undo_file") {
+                    if self.may_rewind() {
+                        return Some(Outcome::UndoFile(rest.into()));
+                    }
+                    let m = self.t(if self.mode == "interactive" { "chat.busy" } else { "chat.need_control" });
+                    self.print(yellow(&m));
                 }
             }
             "rewind" if rest.is_empty() => {

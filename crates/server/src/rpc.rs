@@ -60,6 +60,7 @@ pub const CAPABILITIES: &[&str] = &[
     "logs",
     "commands",
     "undo",
+    "session.undo_file",
     "shell",
     "command.stop",
     "command.background",
@@ -116,7 +117,7 @@ fn access(method: &str) -> Option<Access> {
         | "session.changes" | "session.points" | "command.list" | "command.expand" | "mcp.list" | "hooks.list"
         | "model.list" | "file.find" | "grant.list" | "grant.check" | "grant.report" | "instruction.list"
         | "agent.definitions" | "task.result" => Read,
-        "session.auto_history" | "command.active" => Read,
+        "session.auto_history" | "command.active" | "session.file_changes" => Read,
         "daemon.stop"
         | "daemon.retire"
         | "session.create"
@@ -184,6 +185,7 @@ fn access(method: &str) -> Option<Access> {
         | "learning.decide"
         | "learning.run"
         | "session.undo"
+        | "session.undo_file"
         | "session.leave_files"
         | "session.redo"
         | "session.rewind"
@@ -1500,7 +1502,19 @@ impl Server {
             }
 
             "session.changes" => json!(healix_agent::undo::changes(&self.rt, &session()?.id)?),
-            "session.undo" | "session.redo" | "session.rewind" => {
+            "session.file_changes" => {
+                let i = session()?;
+                let last = self.rt.db.tx(|c| healix_agent::rewind::newest(c, &i.id))?;
+                let mut files =
+                    healix_agent::undo::file_changes(&self.rt, std::path::Path::new(&i.workspace), &i.id, last).await?;
+                if conn.role != Role::Operator || !self.can_undo_file(&i)? || self.check_control(conn, &i.id).is_err() {
+                    for file in &mut files {
+                        file["can_undo"] = Value::Bool(false);
+                    }
+                }
+                Value::Array(files)
+            }
+            "session.undo" | "session.undo_file" | "session.redo" | "session.rewind" => {
                 let i = session()?;
                 self.adopt(&i.id)?;
                 self.check_control(conn, &i.id)?;
@@ -1519,6 +1533,13 @@ impl Server {
                 };
                 let mut order = Order { what: What::Undo, discard, conversation: false, by: conn.user.clone() };
                 match method {
+                    "session.undo_file" => {
+                        if order.discard != Discard::No {
+                            bail!(Said::new("undo.unavailable"));
+                        }
+                        order.what = What::File(p["file_id"].as_i64().context(Said::new("undo.unavailable"))?);
+                        last = Some(p["last"].as_i64().context(Said::new("undo.unavailable"))?);
+                    }
                     "session.redo" => order.what = What::Redo,
                     "session.rewind" => {
                         order.what = What::Since(p["point"].as_i64().context(Said::new("e.point_is_missing"))?);
@@ -1537,6 +1558,10 @@ impl Server {
                 let _reserved = self.reserve(&i.id).await?;
                 // Something may have been sent before that.
                 self.require_quiet(&i.id)?;
+                self.check_control(conn, &i.id)?;
+                if matches!(order.what, What::File(_)) && !self.can_undo_file(&self.rt.sessions.get(&i.id)?)? {
+                    return Err(RpcError::said(code::DENIED, Said::new("undo.unavailable")).into());
+                }
                 self.go_back(&i, &order, files, last).await?
             }
             "session.leave_files" => {

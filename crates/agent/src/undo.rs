@@ -150,6 +150,7 @@ struct File {
     after: Option<Vec<u8>>,
     /// Something else changed it between two changes of the agent.
     mixed: bool,
+    moved: bool,
 }
 
 /// Rows joined per file, in order.
@@ -163,6 +164,7 @@ fn files(rt: &Runtime, filter: &str, args: impl healix_storage::rusqlite::Params
             hash: r.get(4)?,
             after: r.get(5)?,
             mixed: false,
+            moved: false,
         };
         Ok((f, r.get::<_, Option<String>>(6)?))
     };
@@ -174,7 +176,9 @@ fn files(rt: &Runtime, filter: &str, args: impl healix_storage::rusqlite::Params
     let mut names = Names::default();
     for (mut f, was) in rows {
         // Earlier versions named a file that they created in another way.
-        f.path = names.of(&f.path);
+        let resolved = names.of(&f.path);
+        f.moved = resolved != f.path;
+        f.path = resolved;
         match out.get_mut(&f.path) {
             Some(o) => {
                 let was = was.or_else(|| f.before.as_ref().map(sha256_hex));
@@ -183,6 +187,7 @@ fn files(rt: &Runtime, filter: &str, args: impl healix_storage::rusqlite::Params
                     // Not known is no reason to believe that it was the agent.
                     o.mixed = true;
                 }
+                o.moved |= f.moved;
                 o.rows.extend(f.rows);
                 (o.hash, o.after) = (f.hash, f.after);
             }
@@ -197,9 +202,31 @@ fn files(rt: &Runtime, filter: &str, args: impl healix_storage::rusqlite::Params
 /// What the agent changed in a session and has not been taken back, compared
 /// with the files as they are now.
 pub fn changes(rt: &Runtime, session: &str) -> Result<Vec<Value>> {
+    report(files(rt, "undone IS NULL", [session])?, None)
+}
+
+/// Review exactly the files a selective undo can address. Earlier prompts
+/// remain part of the cumulative report, not this one.
+pub async fn file_changes(rt: &Arc<Runtime>, workspace: &Path, session: &str, last: i64) -> Result<Vec<Value>> {
+    let (rt, ws, id) = (rt.clone(), workspace.to_path_buf(), session.to_owned());
+    on_disk(move || {
+        let filter = "undone IS NULL AND turn = (SELECT turn FROM file_changes
+            WHERE session_id=?1 AND undone IS NULL ORDER BY id DESC LIMIT 1)";
+        report(files(&rt, filter, [&id])?, Some((&real(&ws), last)))
+    })
+    .await
+}
+
+fn report(files: Vec<File>, review: Option<(&Path, i64)>) -> Result<Vec<Value>> {
     let mut out = vec![];
-    for f in files(rt, "undone IS NULL", [session])? {
+    for f in files {
         let p = Path::new(&f.path);
+        if let Some((root, _)) = review
+            && (f.moved || !p.starts_with(root))
+        {
+            // Never follow a replacement link or offer an external path.
+            continue;
+        }
         if is_no_file(p) {
             out.push(json!({"path": f.path, "state": "changed", "changed_since": true, "diff": "(no regular file any more)"}));
             continue;
@@ -220,9 +247,16 @@ pub fn changes(rt: &Runtime, session: &str) -> Result<Vec<Value>> {
             _ => "changed",
         };
         let ours = now.as_ref().map_or(f.hash == GONE, |b| sha256_hex(b) == f.hash);
-        out.push(
-            json!({"path": f.path, "state": state, "changed_since": !ours, "diff": healix_core::redact::redact(&diff)}),
-        );
+        let mut change =
+            json!({"path": f.path, "state": state, "changed_since": !ours, "diff": healix_core::redact::redact(&diff)});
+        if let Some((root, last)) = review {
+            change["file_id"] = json!(f.rows.last());
+            change["last"] = json!(last);
+            change["relative"] = json!(p.strip_prefix(root)?.to_string_lossy());
+            change["changed_since"] = json!(!ours || f.mixed);
+            change["can_undo"] = json!(ours && f.kept && !f.mixed);
+        }
+        out.push(change);
     }
     Ok(out)
 }
@@ -232,6 +266,8 @@ pub fn changes(rt: &Runtime, session: &str) -> Result<Vec<Value>> {
 pub enum What {
     /// The latest prompt that changed files.
     Undo,
+    /// Last record of one file from the latest prompt.
+    File(i64),
     /// The one that was undone last.
     Redo,
     /// Everything since a message.
@@ -340,7 +376,7 @@ pub async fn take_back<T>(
         if let Some(why) = missing(&ws, None) {
             bail!(Said::new("e.nothing_was_changed_why").with("why", &why));
         }
-        plan(&rt2, &id, o.what, &o.discard)
+        plan(&rt2, &id, &ws, o.what, &o.discard)
     })
     .await?;
     rt.db.tx(|c| {
@@ -436,7 +472,7 @@ pub fn give_up(rt: &Runtime, session: &str) -> Result<Vec<String>> {
     Ok(files)
 }
 
-fn plan(rt: &Runtime, session: &str, what: What, discard: &Discard) -> Result<Plan> {
+fn plan(rt: &Runtime, session: &str, workspace: &Path, what: What, discard: &Discard) -> Result<Plan> {
     let again = what == What::Redo;
     let latest = |sql: &str, none: &'static str| {
         let Some(t) = rt.db.row(sql, [session])? else { bail!(Said::new(none)) };
@@ -444,17 +480,32 @@ fn plan(rt: &Runtime, session: &str, what: What, discard: &Discard) -> Result<Pl
         Ok((s("turn"), s("prompt")))
     };
     let (prompt, mut turns) = match what {
-        What::Undo => {
+        What::Undo | What::File(_) => {
             let sql =
                 "SELECT turn, prompt FROM file_changes WHERE session_id=?1 AND undone IS NULL ORDER BY id DESC LIMIT 1";
             let (turn, prompt) = latest(sql, "e.the_agent_has_changed_no_files_here")?;
-            (prompt, vec![files(rt, "turn=?2 AND undone IS NULL", [session, &turn])?])
+            let mut turn_files = files(rt, "turn=?2 AND undone IS NULL", [session, &turn])?;
+            if let What::File(id) = what {
+                turn_files.retain(|f| f.rows.last() == Some(&id));
+                if !matches!(&turn_files[..], [f] if !f.moved && Path::new(&f.path).starts_with(real(workspace)))
+                    || discard != &Discard::No
+                {
+                    bail!(Said::new("undo.unavailable"));
+                }
+            }
+            (prompt, vec![turn_files])
         }
         What::Redo => {
             // Undoing goes from new to old: of one moment, the oldest was the last.
             let sql = "SELECT turn, prompt FROM file_changes WHERE session_id=?1 AND undone IS NOT NULL ORDER BY undone DESC, id LIMIT 1";
             let (turn, prompt) = latest(sql, "e.nothing_was_undone")?;
-            (prompt, vec![files(rt, "turn=?2 AND undone IS NOT NULL", [session, &turn])?])
+            // Restore only the paths taken back together. A joined prompt
+            // can split a single file's edits across an earlier rewind and
+            // a later undo. Keep its whole turn together as before.
+            let filter = "turn=?2 AND undone IS NOT NULL AND path IN (
+                SELECT path FROM file_changes WHERE session_id=?1 AND turn=?2
+                AND undone=(SELECT max(undone) FROM file_changes WHERE session_id=?1))";
+            (prompt, vec![files(rt, filter, [session, &turn])?])
         }
         What::Since(seq) => {
             if rt.db.count("SELECT changes_lost FROM sessions WHERE id=?1", [session])? >= seq {
@@ -553,7 +604,21 @@ fn check(
 
 /// Record which files were taken back, with what was there, or done again.
 fn record(c: &Connection, session: &str, p: &Plan, only: Option<&[String]>) -> Result<()> {
-    let undone = (!p.again).then(now);
+    // Consecutive undos can complete within one millisecond. Keep batches
+    // distinct even then, without changing the schema or the timestamp format.
+    let undone = if p.again {
+        None
+    } else {
+        let latest: Option<String> =
+            c.query_row("SELECT max(undone) FROM file_changes WHERE session_id=?1", [session], |r| r.get(0))?;
+        let mut at = now();
+        if let Some(previous) = latest.filter(|l| l >= &at) {
+            at = healix_core::fmt_time(
+                previous.parse::<chrono::DateTime<chrono::Utc>>()? + chrono::Duration::milliseconds(1),
+            );
+        }
+        Some(at)
+    };
     for f in p.turns.iter().flatten().filter(|f| only.is_none_or(|o| o.contains(&f.path))) {
         for id in &f.rows {
             c.execute("UPDATE file_changes SET undone=?2 WHERE id=?1", params![id, undone])?;
@@ -579,7 +644,7 @@ async fn put(c: &Change, back: bool) -> Result<Option<std::fs::Permissions>> {
             return Ok(None);
         }
         let mode = std::fs::metadata(p).ok().map(|m| m.permissions());
-        if read(p)? != *from {
+        if real(p) != p || read(p)? != *from {
             bail!(Said::new("e.it_was_changed_since").with("path", &c.path));
         }
         // Nobody waits for this any more.
