@@ -1118,6 +1118,7 @@
 "result.matches" = "{n}건 일치"
 "result.range" = "{total}줄 중 {from}-{to}줄"
 "chat.no_output" = "(출력 없음)"
+"chat.output_omitted" = "… 출력 일부 생략"
 "chat.more_lines" = "… +{n}줄 (Ctrl+O)"
 "chat.more_for_model" = "… +{n}줄은 모델만 가지고 있습니다"
 "chat.note.restarted" = "(답변이 끊겨 다시 시작합니다)"

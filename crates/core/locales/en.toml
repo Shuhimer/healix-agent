@@ -1118,6 +1118,7 @@
 "result.matches" = "{n} matches"
 "result.range" = "lines {from}-{to} of {total}"
 "chat.no_output" = "(no output)"
+"chat.output_omitted" = "… Output omitted"
 "chat.more_lines" = "… +{n} lines (Ctrl+O)"
 "chat.more_for_model" = "… +{n} lines, which only the model has"
 "chat.note.restarted" = "(the answer was interrupted and starts again)"

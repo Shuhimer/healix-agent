@@ -316,23 +316,60 @@ pub(crate) fn cell_lines(s: &str, width: usize) -> Vec<String> {
     rows.into_iter().map(painted).collect()
 }
 
+// A literal destination, never a terminal hyperlink. Bound the search from
+// each opening bracket so unfinished streaming lines cannot cause long scans.
+fn link(s: &str) -> Option<(&str, &str, &str)> {
+    let s = s.strip_prefix('[')?;
+    let end = s[..text::floor_boundary(s, 1024)].find("](")?;
+    let label = &s[..end];
+    if label.is_empty() || label.contains(['[', ']']) {
+        return None;
+    }
+    let dest = &s[end + 2..];
+    let mut depth = 0;
+    for (i, c) in dest.char_indices().take(4096) {
+        match c {
+            ')' if depth == 0 => return (i > 0).then(|| (label, &dest[..i], &dest[i + 1..])),
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
 fn inline(s: &str, whole: bool) -> String {
+    // Keep decisions and monochrome copies literal.
+    let rich = !whole && crate::view::color();
     let mut out = String::new();
     let mut rest = s;
-    while let Some(i) = rest.find(['`', '*']) {
+    while let Some(i) = rest.find(['`', '*', '[']) {
         out.push_str(&rest[..i]);
         let tail = &rest[i..];
+        if rich
+            && !out.ends_with('!')
+            && let Some((label, url, after)) = link(tail)
+        {
+            out.push_str(&cyan(&text::visible(label)));
+            out.push_str(" (");
+            out.push_str(&text::visible(url));
+            out.push(')');
+            rest = after;
+            continue;
+        }
         let mark = if tail.starts_with("**") {
             "**"
         } else if tail.starts_with('`') {
             "`"
+        } else if rich && tail.starts_with('*') {
+            "*"
         } else {
             ""
         };
         let inner = (!mark.is_empty()).then(|| tail[mark.len()..].find(mark)).flatten().filter(|n| *n > 0);
         // `src/**/a and b/**` are paths, and the stars belong to them.
         let words = |n: usize| {
-            let (t, next) = (&tail[2..2 + n], tail[4 + n..].chars().next());
+            let (t, next) = (&tail[mark.len()..mark.len() + n], tail[2 * mark.len() + n..].chars().next());
             let ends = |c: char| c.is_alphanumeric() || ".:!?)`".contains(c);
             out.chars().next_back().is_none_or(|c| c.is_whitespace() || "(\"".contains(c))
                 && t.starts_with(|c: char| c.is_alphanumeric() || c == '`')
@@ -340,11 +377,15 @@ fn inline(s: &str, whole: bool) -> String {
                 && !t.contains(['/', '*'])
                 && next.is_none_or(|c| c.is_whitespace() || ",.:;!?)\"".contains(c))
         };
-        let inner = inner.filter(|n| !whole || mark == "`" || words(*n));
+        let inner = inner.filter(|n| mark == "`" || (!whole && mark == "**") || words(*n));
         match inner {
             Some(n) => {
                 let t = &tail[mark.len()..mark.len() + n];
-                out.push_str(&if mark == "`" { cyan(t) } else { bold(t) });
+                out.push_str(&match mark {
+                    "`" => cyan(t),
+                    "*" => crate::view::paint("3", t),
+                    _ => bold(t),
+                });
                 rest = &tail[2 * mark.len() + n..];
             }
             None => {
