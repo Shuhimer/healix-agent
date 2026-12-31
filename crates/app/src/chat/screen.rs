@@ -143,7 +143,7 @@ pub fn wrap(s: &str, width: usize) -> Vec<String> {
         let content = if n == 0 {
             part
         } else if let Some((code, rest)) = part.strip_prefix('[').and_then(|s| s.split_once('m'))
-            && ["", "0", "1", "2", "31", "32", "33", "34", "35", "36", "37", "91", "92", "93", "95", "96"]
+            && ["", "0", "1", "2", "3", "31", "32", "33", "34", "35", "36", "37", "91", "92", "93", "95", "96"]
                 .contains(&code)
         {
             let attr = &part[..part.len() - rest.len()];
@@ -361,7 +361,7 @@ mod tests {
     fn wrapped_styles_are_independent_rows() {
         assert_eq!(wrap("a\x1b[2Jb\x1b]0;title\x07c", 40), ["abc"]);
         for width in [40, 80, 40] {
-            for (code, tag) in [("31", "error "), ("32", "+ ")] {
+            for (code, tag) in [("3", "italic "), ("31", "error "), ("32", "+ ")] {
                 let raw = format!("{tag}{}", "한e\u{301}👩‍💻".repeat(60));
                 let start = format!("\x1b[{code}m");
                 let lines = wrap(&format!("{start}{raw}\x1b[0m\nplain"), width);
