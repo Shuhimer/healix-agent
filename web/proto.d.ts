@@ -49,6 +49,26 @@ export interface SessionSummary {
     permission: Profile;
     controller: string | null;
     updated_at: string;
+    effort?: string | null;
+    effort_default?: string | null;
+    accept_edits?: boolean | null;
+    planning?: boolean | null;
+    auto_approve?: unknown | null;
+}
+export interface FileChange {
+    path: string;
+    state: string;
+    changed_since: boolean;
+    diff: string;
+    relative?: string | null;
+    file_id?: number | null;
+    last?: number | null;
+    can_undo?: boolean | null;
+}
+export interface Compaction {
+    compacted: boolean;
+    before: number | null;
+    after: number | null;
 }
 export interface TaskSummary {
     id: string;
@@ -56,9 +76,16 @@ export interface TaskSummary {
     state: string;
     prompt: string;
     result: string;
+    result_truncated?: boolean | null;
+    attempt?: number | null;
     error: string;
 }
+export interface TaskResultPage {
+    text: string;
+    total: number;
+}
 export interface CreateSession {
+    require_model?: boolean;
     request_id?: string | null;
     name?: string | null;
     description?: string;
@@ -70,6 +97,7 @@ export interface CreateSession {
     kind?: string;
     incident?: string | null;
     model?: string | null;
+    effort?: string | null;
     temperature?: number | null;
     max_output_tokens?: number | null;
     instructions?: string | null;
@@ -102,6 +130,7 @@ export interface Submit {
     max_attempts?: number | null;
     notify?: boolean | null;
     model?: string | null;
+    effort?: string | null;
     max_steps?: number | null;
     join?: boolean;
     images?: Array<SentImage>;
@@ -109,6 +138,7 @@ export interface Submit {
 }
 export declare const messages: {
     readonly en: {
+        readonly TRUNCATED: "The daemon shortened the answer. Update and restart the daemon, then retrieve the task by ID.";
         readonly UNAVAILABLE: "The bridge could not start. Check the executable and connection mode.";
         readonly VERSION: "Incompatible HEALIX protocol or missing capability. Update the older program.";
         readonly IDENTITY: "The server identity changed.";
@@ -120,6 +150,7 @@ export declare const messages: {
         readonly OVERFLOW: "The event queue is full. Resume from the last event number.";
     };
     readonly ko: {
+        readonly TRUNCATED: "데몬이 답변을 줄였습니다. 데몬을 업데이트하고 재시작한 뒤 작업 ID로 다시 조회하세요.";
         readonly UNAVAILABLE: "브리지를 시작하지 못했습니다. 실행 파일과 연결 방식을 확인하세요.";
         readonly VERSION: "HEALIX 규격이 맞지 않거나 필요한 기능이 없습니다. 이전 버전인 프로그램을 업데이트하세요.";
         readonly IDENTITY: "서버 식별자가 변경됐습니다.";

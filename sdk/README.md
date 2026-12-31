@@ -57,3 +57,30 @@ For your own tool, register a trusted local MCP server separately, e.g.
 `healix mcp add tickets -- node /opt/tickets/server.mjs`. Restart an existing
 daemon after changing settings. A session can then request the ticket tool
 under its existing permissions. No JavaScript callback is run by the SDK.
+
+## Review a session before changing it
+
+Use `client.models.list()` for configured model IDs without contacting providers.
+Call `session.get()` to display the current settings. Send that same snapshot
+to `setModel(model, snapshot)`, `setPermission(mode, snapshot)` or
+`setEffort(level, snapshot)`. A stale selection or a busy chat can be refused.
+Show the new state for another review. Never retry a change automatically.
+Use `session.run(prompt, {effort:"high"})` to override one task. Levels are
+`low`, `medium`, `high`, `xhigh` and `default`. Providers may lower the level.
+
+`session.fork(name)` returns a summary. Resume its ID to work in the copy.
+`session.compact(focus)` can use model tokens. For the latest recorded file
+edits, show the path and diff before accepting a decision from a person.
+
+```js
+for (const file of await session.fileChanges()) {
+  if (file.can_undo && await confirmWithUser(file.relative, file.diff)) {
+    await session.undoFile(file, { confirm: true });
+    break;
+  }
+}
+```
+
+Implement `confirmWithUser` in the calling application. Keep the original
+review object in memory. Reopen the review after a disconnect or a change.
+There is no force option. Shell writes may be outside this history.

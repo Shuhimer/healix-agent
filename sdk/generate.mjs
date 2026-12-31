@@ -91,7 +91,7 @@ const all = [
   }),
   record(proto, "enum", "Role"),
   ...["Profile", "Priority", "MemoryScope"].map((n) => record(config, "enum", n)),
-  ...["Hello", "Event", "Filter", "RpcError", "SessionSummary", "TaskSummary", "TaskResultPage"].map((n) =>
+  ...["Hello", "Event", "Filter", "RpcError", "SessionSummary", "FileChange", "Compaction", "TaskSummary", "TaskResultPage"].map((n) =>
     record(proto, "struct", n),
   ),
   record(server, "struct", "CreateSession"),

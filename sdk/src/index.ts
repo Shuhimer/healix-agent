@@ -1,12 +1,13 @@
 import { Link } from "./bridge.js";
 import type { Options } from "./bridge.js";
-import type { CreateSession, Event, SessionSummary, Submit, TaskResultPage, TaskSummary } from "./proto.js";
+import type { Compaction, FileChange, Profile, CreateSession, Event, SessionSummary, Submit, TaskResultPage, TaskSummary } from "./proto.js";
 
 export { HealixError } from "./bridge.js";
 export type { Options } from "./bridge.js";
 export type * from "./proto.js";
 
-export type RunOptions = Pick<Submit, "model" | "images" | "max_steps" | "timeout_secs" | "join">;
+export type Effort = "default" | "low" | "medium" | "high" | "xhigh";
+export type RunOptions = Pick<Submit, "model" | "images" | "max_steps" | "timeout_secs" | "join"> & { effort?: Effort };
 export type RunEvent =
   | { type: "submitted"; id: string }
   | { type: "result"; task: TaskSummary }
@@ -22,6 +23,71 @@ export class Session {
     readonly id: string,
     readonly readOnly: boolean,
   ) {}
+  private readonly reviews = new WeakMap<FileChange, string>();
+
+  async get() {
+    return this.link.request<SessionSummary>("session.get", { session: this.id });
+  }
+
+  private writable(capability: string) {
+    if (this.readOnly) throw this.link.error("DENIED");
+    this.link.require(capability);
+  }
+
+  private async update(expected: SessionSummary, patch: object) {
+    this.writable("session.guarded_update");
+    if (expected?.id !== this.id) throw this.link.error("DENIED");
+    const { model, permission, effort, planning, accept_edits, auto_approve } = expected;
+    const expected_mode = { model, permission, effort, planning, accept_edits, auto_approve: !!auto_approve };
+    return this.link.request<SessionSummary>("session.update", { session: this.id, expected_mode, ...patch }, true);
+  }
+
+  async setModel(model: string, expected: SessionSummary) {
+    return this.update(expected, { model });
+  }
+
+  async setEffort(effort: Effort, expected: SessionSummary) {
+    this.writable("session.effort");
+    return this.update(expected, { effort });
+  }
+
+  async setPermission(mode: Profile | "accept_edits" | "plan", expected: SessionSummary) {
+    const patch = mode === "plan" ? { planning: true } :
+      { permission: mode === "accept_edits" ? "interactive" : mode, accept_edits: mode === "accept_edits" };
+    return this.update(expected, patch);
+  }
+
+  async fork(name?: string, history = true) {
+    this.writable("sessions");
+    return this.link.request<SessionSummary>("session.fork", { session: this.id, name, history }, true);
+  }
+
+  async compact(focus = "") {
+    this.writable("sessions");
+    return this.link.request<Compaction>("session.compact", { session: this.id, focus }, true);
+  }
+
+  async fileChanges() {
+    this.link.require("session.undo_file");
+    const rows = await this.link.request<FileChange[]>("session.file_changes", { session: this.id });
+    for (const row of rows) {
+      Object.freeze(row);
+      if (!this.readOnly && row.can_undo === true && !row.changed_since &&
+          Number.isSafeInteger(row.file_id) && Number.isSafeInteger(row.last)) {
+        this.reviews.set(row, this.link.hello.client_id);
+      }
+    }
+    return rows;
+  }
+
+  async undoFile(file: FileChange, options: { confirm: true }) {
+    this.writable("session.undo_file");
+    if (options?.confirm !== true || !this.reviews.has(file) ||
+        this.reviews.get(file) !== this.link.hello.client_id) throw this.link.error("DENIED");
+    this.reviews.delete(file);
+    await this.link.request("session.undo_file", { session: this.id, file_id: file.file_id, last: file.last }, true);
+  }
+
   async tasks() {
     return this.link.request<TaskSummary[]>("task.list", { session: this.id });
   }
@@ -64,13 +130,14 @@ export class Session {
   }
   async *run(prompt: string, options: RunOptions = {}): AsyncGenerator<RunEvent> {
     if (this.readOnly) throw this.link.error("DENIED");
-    const { images, join, model, max_steps, timeout_secs } = options;
+    const { images, join, model, effort, max_steps, timeout_secs } = options;
+    if (effort !== undefined) this.link.require("session.effort");
     if (images?.length) this.link.require("images");
     if (join) this.link.require("tasks.join");
     const session = this.id;
     const { id } = await this.link.request<TaskSummary>(
       "task.submit",
-      { session, prompt, images, join, model, max_steps, timeout_secs },
+      { session, prompt, images, join, model, effort, max_steps, timeout_secs },
       true,
     );
     yield { type: "submitted", id };
@@ -158,6 +225,13 @@ export async function createHealix(options: Options = {}) {
     get hello() {
       return structuredClone(link.hello);
     },
+    models: {
+      list: async () => {
+        link.require("models");
+        const { models } = await link.request<{ models: Array<{ model: string }> }>("model.list", { online: false });
+        return models.map((row) => row.model);
+      },
+    },
     sessions: {
       list: async () => {
         if (!link.hello.capabilities.includes("session_pages"))
@@ -184,6 +258,7 @@ export async function createHealix(options: Options = {}) {
         }
       },
       create: async (params: Omit<CreateSession, "request_id"> = {}) => {
+        if (params.effort != null) link.require("session.effort");
         const s = await link.request<SessionSummary>("session.create", params, true);
         return resume(s.id);
       },

@@ -231,3 +231,31 @@ for (const paged of [true, false])
       syncBuiltinESMExports();
     }
   });
+
+test("missing capabilities fail before sending a mutation or a review", async () => {
+  const { Session } = await import("../dist/index.js");
+  const peer = {
+    require(cap) { throw Object.assign(new Error(cap), { code: "VERSION" }); },
+    request() { assert.fail("unexpected RPC"); },
+  };
+  const s = new Session(peer, "s", false);
+  await assert.rejects(s.fileChanges(), { code: "VERSION" });
+  await assert.rejects(s.setPermission("interactive", { id: "s" }), { code: "VERSION" });
+  await assert.rejects(s.run("prompt", { effort: "high" }).next(), { code: "VERSION" });
+});
+
+test("effort travels on the submitted task only", async () => {
+  const { Session } = await import("../dist/index.js");
+  const peer = {
+    require(cap) { assert.equal(cap, "session.effort"); },
+    async request(method, params, change) {
+      assert.equal(method, "task.submit");
+      assert.equal(params.effort, "xhigh");
+      assert.equal(change, true);
+      return { id: "test" };
+    },
+  };
+  const run = new Session(peer, "s", false).run("prompt", { effort: "xhigh" });
+  assert.equal((await run.next()).value.id, "test");
+  await run.return();
+});
