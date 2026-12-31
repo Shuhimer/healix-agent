@@ -39,6 +39,18 @@ If a result is waiting for database storage, keep the server running,
 check disk space and use `healix task show ID` before repeating work.
 A successful command may already have changed files.
 
+Use `healix continue`, `healix -c` or `healix --continue` in a terminal to
+resume work in this directory. Active work takes priority. The current
+daemon skips automatically named, untitled blank chats. Older daemons
+may still return one. Nothing is deleted. Use `healix resume` to choose
+an earlier chat explicitly. In scripts, `healix -p "explain this project"`
+uses the same path as `healix run`. In chat, try `/cost` for `/usage` and
+`/models` for `/model`. Existing custom commands with those names keep priority.
+
+File suggestions after `@` share an in-memory index per workspace for five
+seconds. Recently changed names can take that long to appear. The index
+does not grant file access.
+
 Run `healix` in the directory where you want to work. The opening message
 says whether you are connected to the local daemon or running standalone.
 If the daemon has work running or waiting for an answer in this directory,

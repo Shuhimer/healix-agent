@@ -3800,5 +3800,40 @@
     "evidence": [
       "The same probe against a closed pipe returned 1 instead of 4 before the fix."
     ]
+  },
+  {
+    "id": "A-74",
+    "title": "Resume work and reuse file indexes",
+    "description": "Support familiar CLI entry points and import model preferences safely.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [],
+    "acceptance": [
+      "Keep blank chats available without putting them ahead of work",
+      "Preserve local configuration and transcript boundaries",
+      "Share concurrent file scans while keeping query ranking"
+    ],
+    "status": "implemented",
+    "tests": [
+      "crates/app/tests/screens.rs::continuity_skips_a_newer_blank_session_without_deleting_it",
+      "crates/app/tests/readiness.rs::continuity_missing_model_explains_recovery_in_korean",
+      "crates/agent/src/find.rs::concurrent_completions_share_one_index",
+      "crates/core/src/foreign.rs::codex_active_profile_imports_only_model_preferences"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu"
+    ],
+    "files": [
+      "crates/app/src/run.rs",
+      "crates/agent/src/find.rs",
+      "crates/core/src/foreign.rs"
+    ],
+    "limitations": [
+      "Older daemons can omit continuation metadata."
+    ],
+    "evidence": [
+      "Use isolated mock workspaces and synthetic autocomplete trees."
+    ]
   }
 ]

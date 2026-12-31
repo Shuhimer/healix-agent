@@ -2938,3 +2938,4 @@
 "browser.effortDefault" = "Default"
 "browser.effortHint" = "Higher levels can cost more and take longer."
 "browser.effortDormant" = "This model does not advertise effort. Your choice will apply on supported models."
+"err.cli.permissions" = "Use `/permissions` in an interactive chat."

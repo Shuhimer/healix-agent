@@ -128,3 +128,20 @@ fn ordinary_doctor_points_to_the_probe_without_requiring_a_sandbox() {
     let ko = e.ok(&["doctor"]);
     assert!(ko.contains("doctor --for sandbox") && ko.contains("샌드박스"), "{ko}");
 }
+
+#[test]
+fn continuity_missing_model_explains_recovery_in_korean() {
+    let e = empty();
+    std::fs::write(e.home().join("config/settings.json"), r#"{"healix":{"language":{"interface":"ko"}}}"#).unwrap();
+    for daemon in [false, true] {
+        if daemon {
+            e.daemon();
+        }
+        let o = e.run(&["run", "hello"]);
+        let why = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(1));
+        assert!(why.contains("모델이 없습니다") && why.contains("healix init"), "{why}");
+        let o = e.run(&["--json", "run", "hello"]);
+        assert!(String::from_utf8_lossy(&o.stdout).contains("No usable model"));
+    }
+}

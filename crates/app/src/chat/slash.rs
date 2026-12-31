@@ -11,6 +11,10 @@ use clap::Parser;
 use healix_core::text;
 use serde_json::{Value, json};
 
+// No-argument lookups only. A user-defined command takes precedence.
+pub(super) const LOOKUPS: &[(&str, &str, &str)] =
+    &[("cost", "usage", "chat.help.usage"), ("models", "model", "chat.help.model")];
+
 pub(super) const HELP: &[(&str, &str)] = &[
     ("/help", "chat.help.help"),
     ("/status", "chat.help.status"),
@@ -125,6 +129,12 @@ impl Chat<'_> {
     pub(super) fn slash(&mut self, line: &str) -> Option<Outcome> {
         let (cmd, rest) = line.split_once(char::is_whitespace).map_or((line, ""), |(c, r)| (c, r.trim()));
         let me = self.id.clone();
+        if rest.is_empty()
+            && let Some((_, target, _)) = LOOKUPS.iter().find(|(name, _, _)| *name == cmd)
+            && !self.commands.iter().any(|c| c.0 == cmd)
+        {
+            return self.slash(target);
+        }
         let some = |s: &str| (!s.is_empty()).then(|| s.to_string());
         match cmd {
             "help" | "?" => {
@@ -554,8 +564,8 @@ impl Chat<'_> {
 }
 
 pub(super) fn suggest(cmd: &str) -> Option<&'static str> {
-    if cmd == "cost" {
-        return Some("usage");
+    if let Some((_, target, _)) = LOOKUPS.iter().find(|(name, _, _)| *name == cmd) {
+        return Some(target);
     }
     if !cmd.is_ascii() || cmd.len() < 3 || cmd.len() > 40 {
         return None;

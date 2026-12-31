@@ -32,6 +32,11 @@ impl Chat<'_> {
                 out.push(Item { insert, detail: about.clone(), run: optional(hint) });
             }
         }
+        for &(name, _, key) in super::slash::LOOKUPS {
+            if !self.commands.iter().any(|c| c.0 == name) {
+                out.push(Item { insert: format!("/{name} "), detail: self.t(key), run: true });
+            }
+        }
         out
     }
 

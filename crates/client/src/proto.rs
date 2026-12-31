@@ -155,7 +155,9 @@ impl RpcError {
         let key = self.data["say"].as_str().unwrap_or("");
         // Only sentences that refuse something: a daemon on another machine
         // may not put other words of ours in the place of its message.
-        let refusal = key.starts_with("e.") || key.starts_with("err.");
+        // This single readiness refusal predates the error prefixes. Never
+        // accept arbitrary doctor messages (including positive diagnoses).
+        let refusal = key.starts_with("e.") || key.starts_with("err.") || key == "doctor.coding_required";
         if lang == Lang::En || !refusal || lang.t(key) == key {
             return self.message.clone();
         }

@@ -664,3 +664,58 @@ fn usage_shows_what_a_service_said_a_request_cost() {
         assert!(s.contains("USD 1.000007") && s.contains(mixed), "{s}");
     }
 }
+
+#[test]
+fn continuity_skips_a_newer_blank_session_without_deleting_it() {
+    let e = Env::new();
+    e.daemon();
+    let used = e.json(&["run", "hello"])["session"].clone();
+    let blank = e.json(&["session", "create"])["id"].clone();
+    let o = piped(&e, &["--continue", "--json"], b"go on");
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(serde_json::from_slice::<Value>(&o.stdout).unwrap()["session"], used);
+    let sessions = e.json(&["session", "list"]);
+    assert!(sessions.as_array().unwrap().iter().any(|s| s["id"] == blank));
+}
+
+#[test]
+fn continuity_print_and_continue_use_existing_routes() {
+    let e = Env::new();
+    let printed = e.json(&["--standalone", "-p", "hello"]);
+    assert_eq!(printed["state"], "completed");
+    let o = piped(&e, &["continue", "--json"], b"go on");
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(serde_json::from_slice::<Value>(&o.stdout).unwrap()["session"], printed["session"]);
+    assert_eq!(e.run(&["-c", "-p", "hello"]).status.code(), Some(2));
+    assert_eq!(e.run(&["--permission", "interactive", "continue"]).status.code(), Some(2));
+}
+
+#[test]
+fn continuity_aliases_show_usage_and_model_choices() {
+    let e = Env::new();
+    e.daemon();
+    e.ok(&["run", "hello"]);
+    let t = high(&e, &[]);
+    t.wait(BANNER);
+    t.line("/cost");
+    let s = t.wait_until("usage or refusal", |s| s.contains("LATENCY") || s.contains("Unknown command"));
+    assert!(s.contains("LATENCY"), "{s}");
+    t.line("/models");
+    t.wait("Tab asks the services");
+}
+
+#[test]
+fn continuity_suggestions_distinguish_lookups_from_prompts() {
+    let e = Env::new();
+    for (name, hint) in [
+        ("cost", "healix usage"),
+        ("models", "healix model list"),
+        ("sessions", "healix session list"),
+        ("permissions", "/permissions"),
+    ] {
+        let o = e.run(&[name]);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(2), "{err}");
+        assert!(err.contains(hint) && !err.contains("healix run"), "{err}");
+    }
+}

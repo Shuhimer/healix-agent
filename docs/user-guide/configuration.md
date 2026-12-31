@@ -441,6 +441,12 @@ healix config import --from all --dry-run   # only look
 healix config import FILE                   # one file in the format of Claude Code
 ```
 
+For Codex, the active user profile can override the top-level model,
+provider and `model_reasoning_effort`. Only low, medium, high and xhigh
+are imported as the shared `effortLevel` preference. Existing settings win.
+Profile permissions, environment and sandbox choices are not imported.
+Preview with `healix config import --from codex --dry-run`.
+
 | From | Files | Taken over |
 | --- | --- | --- |
 | `claude` | `~/.claude`, `~/.claude.json` | model, rules, hooks, variables, MCP servers, skills, commands, subagents, `CLAUDE.md` |
