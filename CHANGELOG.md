@@ -11,6 +11,11 @@ versions follow [Semantic Versioning](https://semver.org/).
   and omit uncertain line counts. Render italics and visible link destinations
   in styled replies. Restore Ctrl+Z and fg for eligible npm launches.
 
+### Fixed
+
+- Keep sentences and pasted text at approval prompts as drafts. Open the
+  denial reason immediately with R and keep it tied to the current request.
+
 ## [0.1.8] - 2026-12-31
 
 ### Added

@@ -247,6 +247,7 @@
 "approval.once" = "One action"
 "approval.session" = "One action or similar actions this session"
 "chat.choice.deny" = "No"
+"chat.choice.saved" = "Saved as draft · Use a shortcut or arrow to choose"
 "chat.choice.keys" = "↑↓ choose · Enter confirms · Esc no · Ctrl+O all details"
 "chat.choice.answer_keys" = "↑↓ choose · Enter answers · or type your own answer"
 "chat.mode.ask" = "asks before changes"

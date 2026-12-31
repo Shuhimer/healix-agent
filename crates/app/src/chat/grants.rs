@@ -48,6 +48,9 @@ const BESIDE: usize = 4;
 
 /// What the person chooses from.
 pub struct Offer {
+    input: super::choice::Input,
+    prefix: String,
+    before: Option<Selection>,
     /// Of the list, or of the approval.
     id: String,
     fingerprint: Value,
@@ -63,6 +66,14 @@ pub struct Offer {
     set: (usize, usize),
     pub(super) arm: Arm,
     pub sent: bool,
+}
+
+struct Selection {
+    set: (usize, usize),
+    rows: Vec<(bool, bool, bool)>,
+    reach: usize,
+    until: usize,
+    least: usize,
 }
 
 fn risky(risk: &str) -> bool {
@@ -150,6 +161,9 @@ impl Offer {
     }
     fn new(id: &Value, fingerprint: &Value, rows: Vec<Row>, approval: bool) -> Self {
         Self {
+            input: super::choice::Input::Fresh,
+            prefix: String::new(),
+            before: None,
             id: id.as_str().unwrap_or("").into(),
             fingerprint: fingerprint.clone(),
             approval,
@@ -186,6 +200,44 @@ impl Offer {
     fn most(&self) -> usize {
         if self.loads() { DAY } else { WITHDRAWN }
     }
+    // A sentence can start with valid scope keys. Undo those tentative
+    // changes as soon as we know this line belongs to the draft.
+    pub(super) fn draft(&mut self, text: &str) -> String {
+        if let Some(before) = self.before.take() {
+            self.set = before.set;
+            self.reach = before.reach;
+            self.until = before.until;
+            self.least = before.least;
+            for (row, prev) in self.rows.iter_mut().zip(before.rows) {
+                (row.on, row.no, row.like) = prev;
+            }
+        }
+        self.input = super::choice::Input::Draft;
+        let mut saved = std::mem::take(&mut self.prefix);
+        saved.push_str(text);
+        saved
+    }
+
+    fn shortcut(&mut self, ch: char) -> bool {
+        use super::choice::Input;
+        if self.input == Input::Draft {
+            return false;
+        }
+        self.before.get_or_insert_with(|| Selection {
+            set: self.set,
+            rows: self.rows.iter().map(|r| (r.on, r.no, r.like)).collect(),
+            reach: self.reach,
+            until: self.until,
+            least: self.least,
+        });
+        if !self.key(ch) {
+            return false;
+        }
+        self.input = Input::Fresh;
+        self.prefix.push(ch);
+        true
+    }
+
     /// Whether the key does something here.
     fn key(&mut self, c: char) -> bool {
         let Some(row) = self.rows.get_mut(self.at) else { return false };
@@ -415,6 +467,13 @@ impl Chat<'_> {
 
     /// Bring what is offered in line with what is open. What waits comes first.
     pub(super) fn offer_grants(&mut self) {
+        // A late Enter from an expired reason must not grant the operation in advance.
+        if let Some(id) = &self.dismissed_reason
+            && self.list["items"].as_array().is_some_and(|items| items.iter().any(|i| i["approval"] == id.as_str()))
+        {
+            self.put_off = self.list["fingerprint"].clone();
+            self.dismissed_reason = None;
+        }
         let front = self.approvals.front().filter(|a| self.longer.as_ref() == Some(&a["id"]));
         let list = (self.approvals.is_empty() && self.question.is_none() && self.asking_switch.is_none())
             .then_some(&self.list)
@@ -443,12 +502,19 @@ impl Chat<'_> {
     pub(super) fn choose_grants(&mut self, k: KeyEvent) -> bool {
         let last = self.last_key;
         let Some(o) = &mut self.offer else { return false };
+        use super::choice::Input;
         let meant = o.arm.meant(last);
         match k.code {
             _ if k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => return false,
             KeyCode::Esc => self.no_grants(),
-            KeyCode::Up => o.step(false),
-            KeyCode::Down | KeyCode::Tab => o.step(true),
+            KeyCode::Up | KeyCode::Down | KeyCode::Tab if o.input != Input::Draft => {
+                o.input = Input::Fresh;
+                o.step(k.code != KeyCode::Up);
+            }
+            KeyCode::Enter if matches!(o.input, Input::Draft | Input::Saved) => {
+                o.input = Input::Saved;
+                self.print(dim(&self.t("chat.choice.saved")));
+            }
             KeyCode::Enter if meant => {
                 if !std::mem::replace(&mut o.sent, true) {
                     let (method, p) = o.answer();
@@ -458,11 +524,12 @@ impl Chat<'_> {
                     self.decide_grants(method, p);
                 }
             }
-            KeyCode::Char('/') if meant => return false,
-            KeyCode::Char(c) if meant => {
-                o.key(c);
+            KeyCode::Char('/') if meant && o.input != Input::Draft && o.prefix.is_empty() => return false,
+            KeyCode::Char(c) if meant && o.shortcut(c) => {}
+            KeyCode::Char(c) => {
+                let text = o.draft(&c.to_string());
+                self.keep(&text);
             }
-            KeyCode::Char(c) => self.keep(&c.to_string()),
             KeyCode::Backspace if !meant => {
                 if let Some(s) = &mut self.stash {
                     s.pop();

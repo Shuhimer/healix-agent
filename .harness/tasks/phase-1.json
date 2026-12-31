@@ -3699,6 +3699,40 @@
     ]
   },
   {
+    "id": "A-76",
+    "title": "Keep sentences out of approval decisions",
+    "description": "Keep sentences out of approval decisions.",
+    "phase": 1,
+    "priority": "P0",
+    "dependencies": [],
+    "status": "implemented",
+    "acceptance": [
+      "Never approve a draft with Enter",
+      "Open denial reasons directly and keep them bound to one request",
+      "Preserve explicit keyboard choices"
+    ],
+    "tests": [
+      "crates/app/tests/approval_input.rs::slow_sentence_is_not_an_approval",
+      "crates/app/tests/approval_input.rs::reason_opens_on_the_letter_and_captures_the_rest",
+      "crates/app/tests/grants.rs::longer_approval_does_not_accept_a_sentence"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu"
+    ],
+    "files": [
+      "crates/app/src/chat/choice.rs",
+      "crates/app/src/chat/grants.rs",
+      "crates/app/src/chat/mod.rs"
+    ],
+    "limitations": [
+      "An unmarked single pasted key is indistinguishable from typing that key."
+    ],
+    "evidence": [
+      "The original scripted PTY completed a write after a slow sentence. Chromium kept both prompts without any approval RPC."
+    ]
+  },
+  {
     "id": "A-75",
     "title": "Review sessions and individual edits",
     "description": "Make terminal and browser controls discoverable while keeping authority on the daemon.",

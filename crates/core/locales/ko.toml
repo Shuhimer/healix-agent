@@ -247,6 +247,7 @@
 "approval.once" = "이번 동작만"
 "approval.session" = "이번 동작 또는 이 세션의 유사 동작"
 "chat.choice.deny" = "아니요"
+"chat.choice.saved" = "초안에 보관했습니다 · 단축키나 방향키로 선택"
 "chat.choice.keys" = "↑↓ 이동 · Enter 확인 · Esc 거부 · Ctrl+O 전체 정보"
 "chat.choice.answer_keys" = "↑↓ 이동 · Enter 답변 · 직접 입력도 가능"
 "chat.mode.ask" = "변경 전에 물음"

@@ -126,6 +126,12 @@ that runs elsewhere and a change of a file elsewhere ask each time. Keys that ar
 your text and never taken for the answer. For dangerous operations the list
 starts at no.
 
+On an approval, press a single shortcut or number and Enter to confirm.
+When offered, R opens the denial reason immediately. Enter sends the
+reason and Esc returns to the list. Other text or a bracketed paste is
+kept as a draft. Enter after that text leaves the decision open. Choose
+again with an arrow or shortcut, or press Esc to decline.
+
 Shift+Tab switches what happens without a question, at once and for this session
 only. The line above the input shows it:
 
