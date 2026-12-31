@@ -1000,6 +1000,22 @@ tab to hide its close button until you unpin it. The grid prefers pinned
 tabs when filling free slots. Pins and layout survive a reconnect on this
 page and disappear on reload or sign-out.
 
+Use **Session activity** (Alt+J) to find pending requests and running work.
+Choose a session to inspect it. Approvals still require control and a decision
+in that session. Alt+K opens the session picker. Ctrl+O opens activity for
+the current chat beside the conversation on wide panes or below it on phones.
+**Enable alerts** requests browser notifications for open sessions while
+the page is hidden. Only the event type appears. Enable them again after
+reloading or signing out. The tab title omits names and message text.
+
+Alt+G searches loaded messages in the current pane. Enter and Shift+Enter
+move between matches. Alt+Enter focuses a result and Escape closes search.
+
+If the server supports images, attach, paste or drop one PNG, JPEG or WebP
+(up to 3.75 MB) in an idle chat. Review the preview and remove it if needed.
+Send with a text prompt. The original file may include location metadata.
+There is no automatic send or retry.
+
 Open **Changes** in a pane to compare files with their contents before the
 session edited them. Expand a filename to see its patch. Check warnings
 about later edits. **Git status** requests the working tree's status on

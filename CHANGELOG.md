@@ -11,6 +11,10 @@ versions follow [Semantic Versioning](https://semver.org/).
   and omit uncertain line counts. Render italics and visible link destinations
   in styled replies. Restore Ctrl+Z and fg for eligible npm launches.
 
+- Find loaded chat messages and pending session requests on the web.
+  Review activity beside wide chats, opt into private alerts and preview
+  an image before sending it from a phone or desktop.
+
 ### Fixed
 
 - Keep sentences and pasted text at approval prompts as drafts. Open the
