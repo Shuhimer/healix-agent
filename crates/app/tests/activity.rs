@@ -32,7 +32,14 @@ fn move_an_operator_command_from_the_inspector_and_stop_the_job() {
     t.send("x");
     t.wait("y confirm");
     t.send("y");
-    t.wait_until("job stopped", |s| s.contains("proc_") && !s.contains("x stop"));
+    // The confirmation itself already hides "x stop". Sending Esc in
+    // that frame can combine with the preceding y in a terminal input batch.
+    t.wait_until("job stopped", |s| {
+        !s.contains("x stop")
+            && !s.contains("y confirm")
+            && s.lines()
+                .any(|line| line.contains("proc_") && (line.contains(" · Failed") || line.contains(" · Completed")))
+    });
     t.send("\x1b");
     t.wait("? keys");
 }
