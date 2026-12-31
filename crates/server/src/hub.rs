@@ -167,11 +167,25 @@ impl Hub {
     /// no caller can forget to.
     pub fn emit(&self, session: &str, task: Option<&str>, kind: &str, payload: Value) -> i64 {
         let payload = redact_json(&payload);
-        let r = self.db.with(|c| {
+        let insert = |c: &healix_storage::rusqlite::Connection| {
             c.prepare_cached("INSERT INTO session_events(at,session_id,task_id,kind,payload) VALUES(?1,?2,?3,?4,?5)")?
                 .execute((now(), session, task, kind, payload.to_string()))?;
             Ok(c.last_insert_rowid())
-        });
+        };
+        // Only presence has an authoritative in-memory snapshot. Never
+        // delay another tab for its history or reorder it by retrying later.
+        let r = if matches!(kind, "client.control" | "client.attached" | "client.detached") {
+            match self.db.write_if_idle(insert) {
+                Ok(None) => {
+                    self.tell(session, task, kind, payload);
+                    return 0;
+                }
+                Ok(Some(seq)) => Ok(seq),
+                Err(e) => Err(e),
+            }
+        } else {
+            self.db.with(insert)
+        };
         match r {
             Ok(seq) => {
                 self.tip.send_if_modified(|t| {
@@ -473,6 +487,32 @@ mod tests {
         assert_eq!(kinds(200), [&["message.user"], &calls[..]].concat());
         assert_eq!(kinds(5), calls);
         assert_eq!(kinds(2), calls[3..]);
+    }
+
+    #[test]
+    fn a_busy_external_writer_leaves_presence_live_and_the_writer_deadline_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let db = Db::open(&path).unwrap();
+        db.with(|c| c.busy_timeout(std::time::Duration::from_millis(420))).unwrap();
+        let h = Hub::new(db).unwrap();
+        let filter = Filter { session: "a".into(), ..Default::default() };
+        let mut lost = h.lost(&filter);
+        let writer = healix_storage::rusqlite::Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert_eq!(h.emit("a", None, "client.control", json!({"client":"one"})), 0);
+        writer.execute_batch("ROLLBACK").unwrap();
+        lost.look();
+        let stored = h.emit("a", None, "client.control", json!({"client":"two"}));
+        assert!(stored > 0);
+        let replay = h.after(&filter, 0, 5).unwrap();
+        assert_eq!(replay.len(), 1);
+        let events = lost.among(replay, false);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].payload["client"], "one");
+        assert_eq!(events[1].payload["client"], "two");
+        let deadline: i64 = h.db.with(|c| c.query_row("PRAGMA busy_timeout", [], |row| row.get(0))).unwrap();
+        assert_eq!(deadline, 420);
     }
 
     #[test]

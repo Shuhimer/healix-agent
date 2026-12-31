@@ -781,13 +781,15 @@ impl Server {
         for (i, source) in [
             "agent_tasks WHERE state NOT IN ('completed','failed','cancelled','interrupted','queued','scheduled')",
             "agent_tasks WHERE state IN ('queued','scheduled')",
-            "approvals WHERE status='pending'",
+            "approvals WHERE status='pending' AND expires_at>?2",
         ]
         .iter()
         .enumerate()
         {
             let sql = format!("SELECT session_id s, count(*) n FROM {source} AND {selected} GROUP BY 1");
-            for r in self.rt.db.rows(&sql, [&scope])? {
+            let rows =
+                if i == 2 { self.rt.db.rows(&sql, [&scope, &now()])? } else { self.rt.db.rows(&sql, [&scope])? };
+            for r in rows {
                 counts.entry(r["s"].as_str().unwrap_or("").into()).or_default()[i] = r["n"].as_i64().unwrap_or(0);
             }
         }
