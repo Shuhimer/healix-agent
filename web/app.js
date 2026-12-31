@@ -3,6 +3,7 @@ import { activity as sessionActivity, denial, timeline } from "./feed.js";
 import { layout } from "./layout.js";
 import { completion } from "./completion.js";
 import { Wire } from "./wire.js";
+import { markdown } from "./markdown.js";
 import { seen } from "./text.js";
 const $ = (id) => document.getElementById(id);
 const words = await fetch("/words.json", { cache: "no-store" }).then((r) => r.json());
@@ -1167,7 +1168,10 @@ function pane(sid, summary, watch = false) {
           label.prepend(node("span", "avatar"));
           el.append(label);
         }
-        el.append(node("div", "body", r.text));
+        const body = node("div", "body");
+        if (r.kind === "assistant" || r.kind === "user") markdown(body, r.text);
+        else body.textContent = r.text;
+        el.append(body);
       }
       r.changed = false;
       mounted.set(r, el);

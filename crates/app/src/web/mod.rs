@@ -129,6 +129,7 @@ fn asset(path: &str) -> Option<(&'static str, &'static [u8])> {
         "/layout.css" => ("text/css", include_bytes!("../../../../web/layout.css")),
         "/app.js" => ("text/javascript; charset=utf-8", include_bytes!("../../../../web/app.js")),
         "/settings.js" => ("text/javascript; charset=utf-8", include_bytes!("../../../../web/settings.js")),
+        "/markdown.js" => ("text/javascript; charset=utf-8", include_bytes!("../../../../web/markdown.js")),
         "/feed.js" => ("text/javascript; charset=utf-8", include_bytes!("../../../../web/feed.js")),
         "/completion.js" => ("text/javascript; charset=utf-8", include_bytes!("../../../../web/completion.js")),
         "/layout.js" => ("text/javascript; charset=utf-8", include_bytes!("../../../../web/layout.js")),
