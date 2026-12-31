@@ -159,3 +159,45 @@ fn the_daemon_is_started_again_whatever_happens_to_the_update() {
     let (ran, code) = n.run(&["update"], &start, "exit 0", Some(windows));
     assert_eq!((ran, code), (vec!["ran daemon start".to_string()], 1));
 }
+
+mod common;
+
+#[test]
+fn npm_job_stops_and_resumes_with_its_client() {
+    use common::{BIN, Env, Tui};
+    let e = Env::new();
+    e.daemon();
+    let n = Npm::new("exit 0");
+    let package = n.dir.path().join("prefix/lib/node_modules/@shuhimer/healix-agent");
+    let native = std::fs::read_dir(package.join("node_modules/@shuhimer"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join("bin/healix");
+    std::fs::remove_file(&native).unwrap();
+    std::os::unix::fs::symlink(BIN, native).unwrap();
+    let t = Tui::spawn_with(&e.home(), &e.work(), &["--norc", "--noprofile", "-i"], 110, 30, |c| {
+        c.get_argv_mut()[0] = "/bin/bash".into();
+        c.env("PS1", "ready> ");
+        c.env("LC_ALL", "C");
+        c.env("DISABLE_AUTOUPDATER", "1");
+        c.env("LAUNCHER", package.join("bin/healix.js"));
+    });
+    t.wait("ready>");
+    t.line("node \"$LAUNCHER\"");
+    t.wait("? keys");
+    t.send("draft-content").wait("draft-content");
+    for _ in 0..3 {
+        let before = t.written_count("Stopped");
+        t.send("\x1a");
+        t.wait_until("launcher stopped", |_| t.written_count("Stopped") > before);
+        t.line("jobs -l");
+        t.wait_until("shell reports stopped launcher", |_| t.written_count("Stopped") > before + 1);
+        let drafts = t.written_count("draft-content");
+        t.line("fg");
+        t.wait_until("draft restored", |_| t.written_count("draft-content") > drafts);
+    }
+    t.send("-after").wait("draft-content-after");
+}

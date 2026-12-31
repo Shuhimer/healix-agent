@@ -819,8 +819,16 @@ pub fn can_suspend() -> bool {
     {
         // SAFETY: process and terminal queries use no pointers.
         unsafe {
-            let me = nix::libc::getpid();
-            me == nix::libc::getpgrp() && nix::libc::getsid(0) != me && nix::libc::tcgetpgrp(0) == me
+            let group = nix::libc::getpgrp();
+            let session = nix::libc::getsid(0);
+            if session <= 0 || group <= 1 || group == session || nix::libc::tcgetpgrp(0) != group {
+                return false;
+            }
+            // The npm launcher waits for its client. Only recognize it when
+            // the kernel confirms our immediate parent leads this job.
+            group == nix::libc::getpid()
+                || (group == nix::libc::getppid()
+                    && healix_core::brand::env("NPM_PID").and_then(|s| s.parse().ok()) == Some(group))
         }
     }
     #[cfg(not(unix))]
@@ -832,9 +840,21 @@ pub fn can_suspend() -> bool {
 pub fn suspend_job() -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        use nix::sys::signal::{Signal, raise};
+        use nix::sys::signal::{Signal, kill, raise};
+        use nix::unistd::{getpgrp, getpid, getppid};
         if can_suspend() {
+            let job = getpgrp();
             loop {
+                if job != getpid() {
+                    // Bash waits for Node, then resumes both with fg. Never
+                    // signal an unrelated process that joins the same group.
+                    if getppid() != job {
+                        return Err(std::io::ErrorKind::NotConnected.into());
+                    }
+                    kill(job, Signal::SIGSTOP)?;
+                }
+                // Target this thread. A group signal can reach another
+                // thread after this one has already restored raw mode.
                 raise(Signal::SIGSTOP)?;
                 // SAFETY: queries the foreground group of standard input.
                 let group = unsafe { nix::libc::tcgetpgrp(0) };
