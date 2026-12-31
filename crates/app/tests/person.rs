@@ -2316,7 +2316,7 @@ fn interrupt_approval_after_taking_control() {
 fn one_file_review_requires_a_fresh_confirmation() {
     let e = Env::new();
     e.daemon();
-    let t = e.tui(&[]);
+    let mut t = e.tui(&[]);
     t.wait("Ask for something");
     t.line("메모 one");
     t.wait("Approve?");
