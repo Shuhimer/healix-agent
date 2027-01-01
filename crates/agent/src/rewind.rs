@@ -34,10 +34,10 @@ fn compacted(c: &Connection, session: &str, seq: i64) -> Result<Option<Before>> 
 pub fn points(rt: &Runtime, session: &str) -> Result<Vec<Value>> {
     let sql = "SELECT seq,created_at FROM messages WHERE session_id=?1 AND role='user' AND rewound IS NULL";
     let at: std::collections::HashMap<i64, String> =
-        rt.db.with(|c| c.prepare(sql)?.query_map([session], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())?;
+        rt.db.read(|c| c.prepare(sql)?.query_map([session], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())?;
     let unknown = rt.db.count("SELECT max(seq) FROM compactions WHERE session_id=?1 AND summary IS NULL", [session])?;
     let lost = rt.db.count("SELECT changes_lost FROM sessions WHERE id=?1", [session])?;
-    let changes: Vec<(i64, String)> = rt.db.with(|c| {
+    let changes: Vec<(i64, String)> = rt.db.read(|c| {
         c.prepare("SELECT after_seq,path FROM file_changes WHERE session_id=?1 AND undone IS NULL ORDER BY after_seq")?
             .query_map([session], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect()

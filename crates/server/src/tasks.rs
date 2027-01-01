@@ -1031,6 +1031,7 @@ impl Server {
         // The same after an interruption, so that all of the work is one.
         let prompt = t["prompt"].as_str().unwrap_or("");
         let mut turn = healix_agent::session::Turn::new(&id, &info.id, prompt);
+        turn.attempt = t["attempt"].as_i64().map(|previous| previous + 1);
         turn.attended = by_person(t["origin"].as_str().unwrap_or(""));
         if turn.attended {
             healix_agent::grants::begin(&self.rt.db, &info.id, &id)?;
@@ -1336,7 +1337,7 @@ impl Server {
             let open = if end.cancelled { format!("{LIVE},{WAITING},'recovering','paused'") } else { LIVE.into() };
             // While running, never commit past a lost lease. When replaying a
             // buffered outcome after release, another process must not own it.
-            let n = self.rt.db.tx(|c| Ok(c.execute(
+            let n = self.rt.db.critical_tx(|c| Ok(c.execute(
                 &format!(
                     "UPDATE agent_tasks SET state=?2, error=CASE WHEN ?3='' THEN error ELSE ?3 END, updated_at=?4,
                      finished_at=?5, result=coalesce(?6,result), steps=steps+?7, input_tokens=input_tokens+?8,
@@ -1459,6 +1460,7 @@ impl Server {
         lock(&self.activity).remove(session);
         lock(&self.owned).remove(session);
         lock(&self.running).remove(session);
+        self.invalidate_approvals(session, id);
         tracing::error!(task = %id, session = %session, "session ownership is no longer certain");
         // Nobody deals with it if the lease was only removed.
         if matches!(self.claim(session), Ok(true)) {

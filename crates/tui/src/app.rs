@@ -369,12 +369,16 @@ impl Ui {
     pub fn update(&mut self, host: &str, u: Update) -> bool {
         // Decisions elsewhere close a review that is open here.
         if let (Update::Event(e), Some(Modal::Review { target, closed, .. })) = (&u, &mut self.modal)
-            && e.kind == "approval.resolved"
+            && matches!(e.kind.as_str(), "approval.resolved" | "approval.invalidated")
             && target.host == host
             && e.payload["id"] == target.id.as_str()
         {
             let status = self.lang.word("dash.state", str(&e.payload, "status"));
-            *closed = Some(format!("{status} ({})", clean(str(&e.payload, "decided_by"))));
+            *closed = Some(if e.kind == "approval.invalidated" {
+                self.lang.t("browser.approvalLost")
+            } else {
+                format!("{status} ({})", clean(str(&e.payload, "decided_by")))
+            });
         }
         let gone = matches!(&u, Update::State(s) if !s.is_live());
         if self.needs_reset(host)

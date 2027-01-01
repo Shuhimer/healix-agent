@@ -287,6 +287,8 @@ impl Ops {
                 self.stop.cancelled().await;
                 return Ok(());
             };
+            let db = self.rt.db.clone();
+            tokio::task::spawn_blocking(move || db.sample_wal()).await?;
             let previous = pressure;
             pressure = previous.sample(self.rt.paths.data_dir.clone()).await;
             *lock(&self.disk_pressure) = Some(pressure);

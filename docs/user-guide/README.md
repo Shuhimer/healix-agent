@@ -563,6 +563,16 @@ be saved. If an interrupted task needs verification, check its changes
 before explicitly resuming. Do not submit the same prompt again while
 its receipt is uncertain.
 
+The browser's **System status** and `healix doctor` also show current
+writer delays, the time since the last saved change and sampled WAL
+checkpoint progress. An unavailable value may mean no write has happened
+yet. A growing queue and an aging active write warrant checking other
+programs using the database. Let a running backup finish before pruning.
+
+If a task loses its session lease while waiting for approval, the prompt
+is withdrawn. A stale answer cannot authorize the next attempt. Check
+the task and its changes before resuming. Only answer a fresh request.
+
 ```sh
 healix daemon start
 healix service install           # instead: starts by itself and after a crash

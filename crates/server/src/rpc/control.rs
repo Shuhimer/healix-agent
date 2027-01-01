@@ -4,9 +4,148 @@ use crate::server::{AttachMode, Lease, Server, lock};
 use anyhow::{Context, Result, bail};
 use healix_client::proto::{RpcError, code};
 use healix_core::i18n::Said;
+use healix_storage::rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
+/// Operators may answer from a dashboard, without taking control. A change of
+/// controller while a decision waits for storage requires a fresh decision.
+pub(crate) struct Approval {
+    pub row: Value,
+    connection: Option<u64>,
+    control: Option<(String, String, Option<std::time::Instant>)>,
+}
+
+fn controller(l: &Lease) -> (String, String, Option<std::time::Instant>) {
+    (l.client.clone(), l.user.clone(), l.gone_since)
+}
+
 impl Server {
+    pub(crate) fn bind_approval(&self, row: Value) -> Approval {
+        let control = lock(&self.leases).get(row["session"].as_str().unwrap_or_default()).map(controller);
+        Approval { row, control, connection: None }
+    }
+
+    pub(super) fn awaiting_approval(&self, conn: &Conn, p: &Value) -> Result<Approval> {
+        let id = p["id"].as_str().unwrap_or("");
+        let mut request = self.bind_approval(self.read_approval(id)?);
+        request.connection = Some(conn.no);
+        Ok(request)
+    }
+
+    // A repeated call may reuse an open id. Bind the decision to what was
+    // observed before waiting, including a transition to or from deferred.
+    fn check_request(&self, c: &Connection, a: &Value) -> Result<()> {
+        let stale = || Said::new("e.this_request_is_no_longer_pending");
+        let context: String = c
+            .query_row(
+                "SELECT context FROM approvals WHERE id=?1 AND fingerprint=?2 AND status='pending' AND expires_at>?3",
+                params![a["id"].as_str(), a["fingerprint"].as_str(), healix_core::now()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(stale)?;
+        if serde_json::from_str::<Value>(&context)? != a["context"] {
+            bail!(stale());
+        }
+        if !self.owns_request(c, a)? {
+            bail!(Said::new("e.task_lost_ownership"));
+        }
+        Ok(())
+    }
+
+    fn owns_request(&self, c: &Connection, a: &Value) -> healix_storage::rusqlite::Result<bool> {
+        let Some(attempt) = active_attempt(a) else { return Ok(true) };
+        c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM locks l JOIN agent_tasks t ON l.resource='session:'||t.session_id
+                 WHERE t.id=?1 AND t.session_id=?2 AND t.attempt=?3 AND t.started=1
+                 AND t.state IN ('running','waiting_for_approval','waiting_for_input')
+                 AND l.owner=?4 AND l.expires_at>?5)",
+            params![
+                a["context"]["caller"]["task"].as_str(),
+                a["session"].as_str(),
+                attempt,
+                self.owner(),
+                healix_core::now()
+            ],
+            |r| r.get(0),
+        )
+    }
+
+    // The watchdog can stop a task before recovery can update SQLite. Do
+    // not offer a live decision in a snapshot during that interval.
+    fn visible_approval(&self, mut a: Value) -> Result<Value> {
+        if a["status"] == "pending" && active_attempt(&a).is_some() {
+            let missing = self.running.try_lock().is_ok_and(|running| {
+                !running
+                    .get(a["session"].as_str().unwrap_or_default())
+                    .is_some_and(|r| a["context"]["caller"]["task"] == r.task && !r.lost.is_cancelled())
+            });
+            if missing || !self.rt.db.read(|c| self.owns_request(c, &a))? {
+                a["status"] = json!("expired");
+                a["lease_lost"] = json!(true);
+                a["deny_options"] = json!(false);
+            }
+        }
+        Ok(a)
+    }
+
+    pub(crate) fn invalidate_approvals(&self, session: &str, task: &str) {
+        let requests = self.rt.db.rows(
+            "SELECT id, context FROM approvals WHERE status='pending' AND json_extract(context,'$.caller.task')=?1",
+            [task],
+        );
+        match requests {
+            Ok(rows) => {
+                for a in rows.iter().filter(|a| active_attempt(a).is_some()) {
+                    self.hub.tell(session, Some(task), "approval.invalidated", json!({"id":a["id"]}));
+                }
+            }
+            Err(error) => tracing::warn!(%error, "could not refresh approvals after lease loss"),
+        }
+    }
+
+    pub(crate) fn decision_tx(
+        &self,
+        request: &Approval,
+        decide: impl FnOnce(&Connection) -> Result<bool>,
+    ) -> Result<bool> {
+        let a = &request.row;
+        let session = a["session"].as_str().unwrap_or_default();
+        let (done, _guards) = self.rt.db.tx(|c| {
+            self.check_request(c, a)?;
+            let done = decide(c)?;
+            // Never wait on a mutex while holding the writer. Keep the guards
+            // through COMMIT just as for a refusal that interrupts the task.
+            let stale = || Said::new("e.busy_task_changed");
+            let connections = if let Some(no) = request.connection {
+                let connections = self.conns.try_lock().map_err(|_| stale())?;
+                if !connections.contains_key(&no) {
+                    bail!(stale());
+                }
+                Some(connections)
+            } else {
+                None
+            };
+            let leases = self.leases.try_lock().map_err(|_| stale())?;
+            if leases.get(session).map(controller) != request.control {
+                bail!(stale());
+            }
+            let running = if active_attempt(a).is_some() {
+                let running = self.running.try_lock().map_err(|_| stale())?;
+                let r = running.get(session).ok_or_else(stale)?;
+                r.check_time();
+                if a["context"]["caller"]["task"] != r.task || r.cancel.is_cancelled() || r.lost.is_cancelled() {
+                    bail!(stale());
+                }
+                Some(running)
+            } else {
+                None
+            };
+            Ok((done, (connections, leases, running)))
+        })?;
+        Ok(done)
+    }
+
     /// Refuse input for a session that somebody else controls.
     pub(super) fn check_control(&self, conn: &Conn, session: &str) -> Result<()> {
         let mode = lock(&self.conns).get(&conn.no).and_then(|c| c.attached.get(session).copied());
@@ -88,6 +227,10 @@ impl Server {
 
     pub fn approval(&self, id: &str) -> Result<Value> {
         let _ = self.rt.db.approval_status(id);
+        self.visible_approval(self.read_approval(id)?)
+    }
+
+    fn read_approval(&self, id: &str) -> Result<Value> {
         let r = self.rt.db.row("SELECT * FROM approvals WHERE id=?1 OR (length(?1)>=4 AND id LIKE '%'||?1)", [id])?;
         Ok(self.approval_json(r.with_context(|| Said::new("e.no_approval").with("id", format!("{:?}", id)))?))
     }
@@ -143,7 +286,14 @@ impl Server {
                 .db
                 .rows("SELECT * FROM approvals ORDER BY status='pending' DESC, requested_at DESC LIMIT 500", [])?
         };
-        Ok(rows.into_iter().map(|a| self.approval_json(a)).collect())
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let a = self.visible_approval(self.approval_json(row))?;
+            if !pending || a["status"] == "pending" {
+                out.push(a);
+            }
+        }
+        Ok(out)
     }
 
     /// A refusal with instructions for the active task requires control of
@@ -170,6 +320,7 @@ impl Server {
         // A pending id can be reused for another turn. Check the current
         // binding in the same transaction that records the refusal.
         let (running, connections, leases) = self.rt.db.tx(|c| {
+            self.check_request(c, a)?;
             let changed = c.execute(
                 "UPDATE approvals SET context=json_set(context,'$.denial_reason',?1,'$.stop_task',?2)
                  WHERE id=?3 AND status='pending' AND json_extract(context,'$.caller.task')=?4
@@ -204,8 +355,8 @@ impl Server {
         self.resolved_approval(id)
     }
 
-    pub(super) fn resolve_approval(&self, conn: &Conn, p: &Value) -> Result<Value> {
-        let a = self.approval(p["id"].as_str().unwrap_or(""))?;
+    pub(super) fn resolve_approval(&self, conn: &Conn, p: &Value, request: Approval) -> Result<Value> {
+        let a = &request.row;
         let id = a["id"].as_str().unwrap_or_default();
         // The decision is about the operation that was shown, not about an id.
         if p["fingerprint"] != a["fingerprint"] {
@@ -215,7 +366,7 @@ impl Server {
             bail!(Said::new("e.this_request_is_already").with("state", a["status"].as_str().unwrap_or("closed")));
         }
         if matches!(p["decision"].as_str(), Some("deny_stop" | "deny_explain")) {
-            return self.deny_current(conn, &a, p);
+            return self.deny_current(conn, a, p);
         }
         let yes = match p["decision"].as_str() {
             Some("approve") => true,
@@ -227,15 +378,25 @@ impl Server {
         if yes && nobody {
             bail!(Said::new("e.nobody_is_there_to_approve"));
         }
+        // The initial insert precedes the caller and operation details.
+        if yes && !a["context"]["caller"]["session"].is_string() {
+            bail!(Said::new("e.this_request_is_no_longer_pending"));
+        }
         let done = if yes && p["grant"].is_object() {
-            self.grant_from_approval(&a, &p["grant"], &conn.user)?
+            self.grant_from_approval(&request, &p["grant"], &conn.user)?
         } else if yes && p["remember"] == true {
             if a["context"]["rememberable"] != true {
                 bail!(Said::new("e.this_action_can_only_be_approved_once"));
             }
-            self.rt.db.approve_for_session(id, &conn.user)?
+            self.decision_tx(&request, |c| {
+                if !healix_storage::decide_in(c, id, "approved", &conn.user)? {
+                    return Ok(false);
+                }
+                c.execute("UPDATE approvals SET remember=1 WHERE id=?1", [id])?;
+                Ok(true)
+            })?
         } else if nobody {
-            self.rt.db.tx(|c| {
+            self.decision_tx(&request, |c| {
                 let done = healix_storage::decide_in(c, id, "denied", &conn.user)?;
                 if done {
                     let sql = "UPDATE approvals SET context=json_set(context,'$.nobody',json('true')) WHERE id=?1";
@@ -244,7 +405,9 @@ impl Server {
                 Ok(done)
             })?
         } else {
-            self.rt.db.decide_approval(id, yes, &conn.user)?
+            self.decision_tx(&request, |c| {
+                healix_storage::decide_in(c, id, if yes { "approved" } else { "denied" }, &conn.user)
+            })?
         };
         if !done {
             bail!(Said::new("e.this_request_is_no_longer_pending"));
@@ -263,4 +426,14 @@ impl Server {
         }
         Ok(a)
     }
+}
+
+// Deferred and explicit advance requests can legitimately outlive a turn.
+fn active_attempt(a: &Value) -> Option<i64> {
+    let context = &a["context"];
+    if context["deferred"] == true || !context["rememberable"].is_boolean() || !context["caller"]["task"].is_string() {
+        return None;
+    }
+    // An old live request without a claim cannot belong to this dispatch.
+    Some(context["attempt"].as_i64().unwrap_or(-1))
 }

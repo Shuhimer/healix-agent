@@ -369,7 +369,8 @@ impl Runtime {
             let limit = Duration::from_secs(10);
             healix_platform::sys::with_deadline(limit, &ctx.cancel, work).await.ok().flatten().map(|d| redact(&d))
         };
-        let context = json!({"diff": diff, "host": self.host.hostname, "user": healix_platform::sys::username(), "privileged": self.host.privileged,
+        let attempt = ctx.session.live().turn.as_ref().and_then(|turn| turn.attempt);
+        let context = json!({"attempt": attempt, "diff": diff, "host": self.host.hostname, "user": healix_platform::sys::username(), "privileged": self.host.privileged,
             "workspace": ctx.session.workspace.display().to_string(), "summary": summary, "rememberable": scope.is_some(),
             "operation": (!always).then_some(op), "caller": caller, "lost": lost, "known": known,
             "grantable": !always && op.grantable(), "loads": op.loads, "files": op.files(), "similar": op.similar().filter(|_| !always)});

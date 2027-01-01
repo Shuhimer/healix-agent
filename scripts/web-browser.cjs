@@ -470,7 +470,8 @@ async function exercise() {
     // paths, command output or raw database error from an old daemon.
     await page.evaluate(() => {
       window.storageSample = {pressure:"conserve", pending_outcomes:2, oldest_pending_ms:18000,
-        recovery_required:3, error:"private diagnostic"};
+        waiting_writes:4, oldest_write_wait_ms:2345, active_write_ms:987, wal_bytes:10240,
+        last_write_ms:"private diagnostic", recovery_required:3, error:"private diagnostic"};
     });
     await page.locator("#health").click();
     await page.locator("#refreshHealth").click();
@@ -479,6 +480,7 @@ async function exercise() {
     assert.ok(!health.includes("private diagnostic"));
     assert.match(health, /Pending results.*2/s);
     assert.match(health, /Recovery required.*3/s);
+    assert.match(health, /Writes waiting.*4.*2345.*987.*10240/s);
     await page.evaluate(() => { window.recoveryExample = true; });
     await page.locator("#recoveries").click();
     await session("Needs repair").getByText(/Transcript missing/).waitFor();
@@ -1158,6 +1160,11 @@ async function exercise() {
     await decision.getByText('"second"').waitFor();
     assert.equal(await typing.inputValue(), "", "What was typed for one request is not taken for the next");
     await arrive("approval.resolved", { id: "second" });
+    await arrive("approval.requested", request("lost-lease"));
+    await decision.getByText('"lost-lease"').waitFor();
+    await arrive("approval.invalidated", { id: "lost-lease" });
+    await decision.getByText('"lost-lease"').waitFor({ state: "hidden", timeout: 4000 });
+    assert.match(await page.locator("#notice").innerText(), /lost its session lease/);
     assert.equal(await page.locator("#answer").inputValue(), "Bl");
     await page.locator("#answer").pressSequentially("ue");
     console.log("Typing while another request arrives passed.");

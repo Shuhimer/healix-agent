@@ -171,7 +171,7 @@ fn files(rt: &Runtime, filter: &str, args: impl healix_storage::rusqlite::Params
     let sql = format!(
         "SELECT id,path,before,kept,hash,after,before_hash FROM file_changes WHERE session_id=?1 AND {filter} ORDER BY id"
     );
-    let rows: Vec<(File, Option<String>)> = rt.db.with(|c| c.prepare(&sql)?.query_map(args, map)?.collect())?;
+    let rows: Vec<(File, Option<String>)> = rt.db.read(|c| c.prepare(&sql)?.query_map(args, map)?.collect())?;
     let mut out: BTreeMap<String, File> = BTreeMap::new();
     let mut names = Names::default();
     for (mut f, was) in rows {
@@ -404,7 +404,7 @@ pub fn told(db: &Db, session: &str, why: &str) -> Result<()> {
 fn begun(rt: &Runtime, session: &str) -> Result<Vec<Change>> {
     let sql = "SELECT path,old,new FROM undoing_files WHERE session_id=?1 ORDER BY path";
     let map = |r: &Row| Ok(Change { path: r.get(0)?, from: r.get(1)?, to: r.get(2)? });
-    rt.db.with(|c| c.prepare(sql)?.query_map([session], map)?.collect())
+    rt.db.read(|c| c.prepare(sql)?.query_map([session], map)?.collect())
 }
 
 /// Files after an interruption.
@@ -513,7 +513,7 @@ fn plan(rt: &Runtime, session: &str, workspace: &Path, what: What, discard: &Dis
             }
             let sql = "SELECT turn,prompt FROM file_changes WHERE session_id=?1 AND undone IS NULL AND after_seq>=?2
                        GROUP BY turn ORDER BY max(id) DESC";
-            let turns: Vec<(String, String)> = rt.db.with(|c| {
+            let turns: Vec<(String, String)> = rt.db.read(|c| {
                 c.prepare(sql)?.query_map(params![session, seq], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
             })?;
             let Some((_, prompt)) = turns.first().cloned() else {

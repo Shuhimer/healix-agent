@@ -588,6 +588,25 @@ OpenAI Responses summaries, the opt-in `openrouter_summaries` setting
 reads the [OpenRouter Chat summary type](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens)
 at the official endpoint. This setting adds no request parameter.
 
+### Writer diagnostics
+
+Within `daemon.info.storage`, `waiting_writes` counts admitted turns waiting
+for the shared writer. `oldest_write_wait_ms` measures the oldest such turn
+and `active_write_ms` the active turn, including SQLite lock acquisition.
+`last_write_ms` is the age of the last successful data change observed by
+the writer. `write_failure_ms` measures time since the first storage failure
+without an intervening successful change. An idle database can retain that
+observation. These optional ages are null when no observation applies.
+`wal_bytes`, `wal_frames`, `checkpointed_frames` and `wal_sample_ms` report
+the latest maintenance sample and its age. Missing data is unknown.
+All counters are local to one database handle and its clones.
+
+A live request invalidated on lease loss may emit `approval.invalidated`
+with the approval `id`. Dismiss the prompt without sending a decision.
+`approval.get` can return `status: "expired"` and `lease_lost: true`
+before storage recovery updates the underlying row. Refresh the pending
+list after reconnecting. The server rechecks authorization on submission.
+
 ### Conversation recovery
 
 With capability `session.recovery`, `session.check` reads a session's referenced

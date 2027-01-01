@@ -140,6 +140,8 @@ fn level(live: &Mutex<Live>, own: Profile, planning_counts: bool) -> Profile {
 /// One prompt and the work on it, as the unit of undoing.
 #[derive(Debug, Clone)]
 pub struct Turn {
+    /// The dispatcher claim that started this turn, shared with its subagents.
+    pub attempt: Option<i64>,
     pub(crate) auto_blocked: bool,
     pub id: String,
     /// The session that a person sees.
@@ -158,6 +160,7 @@ impl Turn {
         let prompt = healix_core::redact::redact(prompt).replace(char::is_control, " ");
         Self {
             id: id.into(),
+            attempt: None,
             auto_blocked: false,
             session: session.into(),
             prompt: healix_core::text::fit(prompt.trim(), 80),

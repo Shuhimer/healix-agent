@@ -8,6 +8,8 @@ mod hybrid;
 pub use hybrid::TranscriptMode;
 mod retention;
 mod session_store;
+mod writers;
+use writers::Class;
 pub mod transcript;
 pub use session_store::{InlineStore, SessionStore};
 
@@ -176,13 +178,25 @@ impl Db {
 
     /// Run a closure with the connection.
     pub fn with<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T> {
-        blocking_write(|| self.access.observe(f(&self.writer()).map_err(Into::into)))
+        self.statement(Class::User, f)
+    }
+
+    fn statement<T>(&self, class: Class, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T> {
+        self.write(class, |c| self.access.observe(f(c).map_err(Into::into)))
     }
 
     /// Run a closure in a write transaction, rolled back on error.
     pub fn tx<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        blocking_write(|| {
-            let mut conn = self.writer();
+        self.transaction(Class::User, f)
+    }
+
+    /// Reserved capacity for lease renewals and terminal task outcomes.
+    pub fn critical_tx<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        self.transaction(Class::Critical, f)
+    }
+
+    fn transaction<T>(&self, class: Class, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        self.write(class, |conn| {
             self.access.transaction(|| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let out = f(&tx)?;
@@ -441,7 +455,7 @@ impl Db {
     /// Hold it for longer. False if it is not the owner's any more, even if
     /// nobody has it now: somebody may have had it.
     pub fn renew(&self, resource: &str, owner: &str, ttl: Duration) -> Result<bool> {
-        self.tx(|c| {
+        self.critical_tx(|c| {
             let at = chrono::Utc::now();
             Ok(c.execute(
                 "UPDATE locks SET expires_at=?3 WHERE resource=?1 AND owner=?2 AND expires_at>?4",
@@ -475,7 +489,22 @@ impl Db {
         }
         remove_abandoned(dest);
         let tmp = beside(dest, &format!(".{}{PARTIAL}", new_id("copy")));
-        let done = self.with(|c| Ok(copy(c, &tmp))).flatten().and_then(|version| {
+        // Protect the copied generation until portable has consumed every
+        // external body, including when cleanup runs in another process.
+        let _pin = self.pin_transcripts()?;
+        let snapshot = || {
+            match &self.access.backup {
+                Some(m) => {
+                    let c = m.lock().unwrap_or_else(|e| e.into_inner());
+                    // Keep one snapshot across rusqlite's 100-page steps.
+                    let tx = c.unchecked_transaction()?;
+                    tx.query_row("PRAGMA user_version", [], |_| Ok(()))?;
+                    copy(&tx, &tmp)
+                }
+                None => copy(&*self.reader()?, &tmp),
+            }
+        };
+        let done = snapshot().and_then(|version| {
             if schema.is_some_and(|s| s != version) {
                 return Ok(false);
             }
@@ -567,9 +596,9 @@ impl Db {
         }
     }
 
-    /// What is wrong with the file. Everybody else waits meanwhile.
+    /// What is wrong with the file.
     pub fn integrity(&self) -> Result<Vec<String>> {
-        self.with(|c| {
+        self.read(|c| {
             let mut out: Vec<String> =
                 c.prepare("PRAGMA quick_check(20)")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
             out.retain(|s| s != "ok");
@@ -621,7 +650,7 @@ impl Db {
             let sql = format!("DELETE FROM {table} WHERE {key} IN ({select} LIMIT ?2)");
             let mut total = 0;
             loop {
-                let n = self.with(|c| {
+                let n = self.statement(Class::Maintenance, |c| {
                     let mut statement = c.prepare_cached(&sql)?;
                     // Use the same clock as approval, lease and task deadlines.
                     // SQLite's wall clock can lag behind it on Windows.
@@ -666,7 +695,7 @@ impl Db {
         del("tool_executions", "id", retention::TOOLS, &se)?;
         // Remove a contiguous expired prefix only, even if the wall clock went
         // backwards. The anchor moves in the very same transaction as the prefix.
-        while self.tx(|c| {
+        while self.transaction(Class::Maintenance, |c| {
             let mut anchor = None;
             {
                 let mut q = c.prepare("SELECT seq, at, hash FROM audit ORDER BY seq LIMIT ?1")?;

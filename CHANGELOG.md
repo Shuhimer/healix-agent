@@ -33,6 +33,13 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Reserve storage capacity for lease renewal and saving outcomes. Back up
+  committed conversations on a separate reader, defer transcript cleanup
+  during backup, and report writer delays and WAL progress in daemon
+  status, doctor and the browser.
+- Withdraw live approval prompts after a session loses its lease. Reject
+  stale decisions before they can authorize a change or create a grant.
+
 - Retry crash-history cleanup when a database writer spans the two-minute
   startup checkpoint. Keep the daemon available during contention.
 - Isolate unreadable conversations during daemon recovery. Check and release

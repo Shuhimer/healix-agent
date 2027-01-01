@@ -226,6 +226,11 @@ impl Chat<'_> {
                 }
                 return;
             }
+            "approval.invalidated" => {
+                self.close_approval(&p["id"]);
+                self.print(self.app.lang.t("browser.approvalLost"));
+                return;
+            }
             "approval.resolved" => {
                 self.close_approval(&p["id"]);
                 if p["decided_by"] == "cancelled" {

@@ -117,12 +117,19 @@ impl Server {
             ) else {
                 continue;
             };
-            let id = a["id"].as_str().unwrap_or_default();
-            // The call that waits uses the grant when it starts.
-            if grants::find(&self.rt.db, &self.rt.host.hostname, &who, &op)?.is_some()
-                && self.rt.db.tx(|c| decide_in(c, id, "settled", by))?
-            {
-                self.resolved_approval(id)?;
+            // The call that waits uses the grant when it starts. A stale
+            // request cannot undo the grant or prevent settling later rows.
+            let request = self.bind_approval(a);
+            let id = request.row["id"].as_str().unwrap_or_default();
+            if grants::find(&self.rt.db, &self.rt.host.hostname, &who, &op)?.is_some() {
+                match self.decision_tx(&request, |c| decide_in(c, id, "settled", by)) {
+                    Ok(true) => {
+                        self.resolved_approval(id)?;
+                    }
+                    Ok(false) => {}
+                    Err(e) if e.is::<Said>() => continue,
+                    Err(e) => return Err(e),
+                }
             }
         }
         Ok(())
@@ -426,7 +433,14 @@ impl Server {
             }
             decided.extend(refused.iter().filter_map(|i| waited(i)).map(|a| (a, "denied")));
             for (a, how) in &decided {
-                if !decide_in(c, a, how, by)? {
+                // A list only owns deferred requests. If a new turn is now
+                // waiting on this id, the old list cannot answer for it.
+                let deferred: bool = c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM approvals WHERE id=?1 AND json_extract(context,'$.deferred')=1)",
+                    [a],
+                    |r| r.get(0),
+                )?;
+                if !deferred || !decide_in(c, a, how, by)? {
                     bail!(gone());
                 }
             }
@@ -484,7 +498,13 @@ impl Server {
 
     /// Approve what waits, and as much more as the person chose with it. False
     /// if it does not wait any more.
-    pub(crate) fn grant_from_approval(&self, a: &Value, p: &Value, by: &str) -> Result<bool> {
+    pub(crate) fn grant_from_approval(
+        &self,
+        request: &crate::rpc::control::Approval,
+        p: &Value,
+        by: &str,
+    ) -> Result<bool> {
+        let a = &request.row;
         let c = &a["context"];
         let op: Op = serde_json::from_value(c["operation"].clone())
             .ok()
@@ -493,7 +513,7 @@ impl Server {
         let t = self.terms(p, &who.session, who.task.as_deref())?;
         t.suits(&who)?;
         let new = t.of((&who.session, &who.workspace), p["covers"].as_str().unwrap_or("exact"), "approval", by);
-        let done = self.rt.db.tx(|c| {
+        let done = self.decision_tx(request, |c| {
             let waits = decide_in(c, a["id"].as_str().unwrap_or(""), "settled", by)?;
             if waits {
                 grants::add_in(c, &self.rt.host.hostname, &op, new)?;
