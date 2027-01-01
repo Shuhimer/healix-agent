@@ -45,3 +45,10 @@ Read pressure counters from memory. Sample WAL bytes and the bundled
 SQLite's `wal_checkpoint(NOOP)` frame counts during upkeep without
 requesting checkpoint work. Report the sample age because a reader or the
 volume may be unavailable. These diagnostics carry no names or SQL text.
+
+A busy in-memory guard does not establish loss of ownership. Try to take
+all necessary guards before the first decision statement. If a guard is
+unavailable, release all partial guards and the empty transaction before
+a short, bounded retry. Each attempt checks the original request and
+live ownership again. A changed request, disconnect or lost lease fails
+closed. Never retry a decision statement, audit insert or commit.
