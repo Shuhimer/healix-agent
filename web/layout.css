@@ -250,3 +250,186 @@
     display: none;
   }
 }
+
+/* Keep an open inspector independent of chat on wide panes. In split views
+   the pane's own dimensions decide whether there is room for both. */
+@container (min-width: 920px) and (min-height: 520px) {
+  .layout-panel > main:has(.activity-panel[open]:not([hidden])) {
+    --rail: clamp(332px, 34cqw, 460px);
+    position: relative;
+    padding-inline-end: var(--rail);
+  }
+  .layout-panel .activity-panel[open]:not([hidden]) {
+    position: absolute;
+    inset: 0 0 0 auto;
+    width: var(--rail);
+    margin: 0;
+    overflow: auto;
+    border: 0;
+    border-left: 1px solid var(--line);
+    border-radius: 0;
+    background: var(--side);
+    box-shadow: none;
+  }
+  .activity-panel[open] > summary {
+    padding: 18px 14px;
+    font-weight: 650;
+  }
+  .activity-toolbar nav {
+    flex-wrap: wrap;
+  }
+  .activity-toolbar input {
+    flex-basis: 100%;
+    margin-bottom: 5px;
+  }
+  .activity-list {
+    max-height: none;
+  }
+  .activity-list pre {
+    max-height: 42cqh;
+  }
+}
+[data-layout="attention"] {
+  position: relative;
+}
+[data-layout="attention"] .layout-badge {
+  position: absolute;
+  inset: -1px -2px auto auto;
+  font-size: 11px;
+  pointer-events: none;
+}
+#inbox {
+  width: min(460px, 100%);
+}
+#inbox .row {
+  justify-content: space-between;
+}
+#inboxStatus {
+  font-size: 13px;
+  color: var(--green);
+  margin: 0 0 12px;
+}
+#inboxList {
+  max-height: 45dvh;
+  overflow: auto;
+  margin: 0 -4px 18px;
+  padding: 4px;
+}
+#inboxList p {
+  color: var(--sub);
+  font-size: 14px;
+}
+.inbox-session {
+  width: 100%;
+  align-items: flex-start;
+  flex-direction: column;
+  gap: 3px;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.inbox-session > * {
+  max-width: 100%;
+  unicode-bidi: plaintext;
+}
+.inbox-session + .inbox-session {
+  margin-top: 7px;
+}
+.inbox-session small:first-child {
+  color: var(--red);
+  font-weight: 650;
+}
+.inbox-session[data-state="busy"] small:first-child {
+  color: var(--green);
+}
+#inbox > small {
+  margin-top: 8px;
+  display: block;
+}
+#alerts[aria-pressed="true"] {
+  background: var(--selected);
+  color: var(--green);
+}
+
+/* Keep the current session label readable beside the most used controls. */
+@media (max-width: 760px) {
+  button, .activity-panel button, .activity-panel summary,
+  .layout-tabs .layout-label, [data-part="busyChoice"] {
+    min-height: 44px;
+  }
+  .icon, .layout-bar [data-layout="close"], .layout-panel [data-part="changes"],
+  .bar .cmd-menu, [data-part="stop"], [data-part="send"] {
+    min-width: 44px;
+  }
+  .layout-bar [data-layout="open"] {
+    display: none;
+  }
+  .layout-controls {
+    gap: 0;
+    padding-inline: 2px;
+  }
+  .layout-tabs { height: 54px; }
+  .layout-tab { padding-inline: 5px 1px; }
+  .layout-label { min-width: 44px; }
+  .bar {
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+  .bar .setting {
+    order: -1;
+    min-width: 44px;
+    flex: 1 1 27%;
+    border: 1px solid var(--line);
+  }
+  .bar [data-part="model"] { flex-basis: 39%; }
+  .bar .cmd-menu { margin-right: auto; }
+  #inbox, .settings {
+    margin: auto auto 0;
+    border-radius: 18px 18px 0 0;
+    padding-bottom: max(20px, env(safe-area-inset-bottom));
+  }
+  .settings button, .settings select, #inbox button { min-height: 44px; }
+}
+@media (max-width: 760px) and (max-height: 520px) {
+  /* With the keyboard up the permission picker still opens scope review. */
+  .bar [data-part="auto"], .bar [data-part="pictureChoose"] { display: none; }
+  .bar .setting {
+    flex: 1 1 44px;
+    padding-inline: 4px;
+  }
+  .bar .setting::after { display: none; }
+  .layout-panel [data-part="compose"] { padding: 5px; }
+  .layout-panel [data-part="prompt"] { min-height: 36px; }
+  .bar .cmd-menu { margin: 0; }
+  .layout-panel .activity-panel:not([open]) > summary { padding-block: 2px; }
+}
+
+[data-part="findBar"], [data-part="picture"] {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  background: var(--side);
+  font-size: 13px;
+}
+[data-part="findBar"] input, [data-part="picture"] span {
+  min-width: 0;
+  flex: 1;
+}
+[data-part="findBar"] input {
+  font-size: 16px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 7px;
+}
+[data-part="picture"] {
+  border-radius: 8px;
+  margin-bottom: 6px;
+}
+.find-match {
+  outline: 2px solid var(--green);
+  outline-offset: 3px;
+}
+@media (max-width: 760px) {
+  [data-part="findBar"] button { min-width: 44px; }
+}

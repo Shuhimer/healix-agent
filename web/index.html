@@ -78,10 +78,18 @@
             <button class="icon" id="release" data-label="releaseControl" data-icon="exit" hidden></button>
             <button class="icon" id="language" data-label="language"></button>
             <button id="theme" class="icon" data-icon="moon" data-label="theme"></button>
+            <button id="findToggle" data-icon="search" data-label="findChat" class="icon" aria-expanded="false" aria-keyshortcuts="Alt+G"></button>
             <button id="changes" data-icon="files" data-label="changes">
               <span data-t="changes"></span>
             </button>
           </header>
+          <div id="findBar" role="search" hidden>
+            <input id="findChat" type="search" data-placeholder="findChat" autocomplete="off" />
+            <output id="findCount"></output>
+            <button id="findPrevious" data-label="findPrevious">↑</button>
+            <button id="findNext" data-label="findNext">↓</button>
+            <button id="findClose" data-label="close" data-icon="close" class="icon"></button>
+          </div>
           <div id="notice" role="alert" hidden></div>
           <div id="submitProgress" role="status" data-t="submitProgress" hidden></div>
           <button type="button" id="retryTab" data-t="retryTab" hidden></button>
@@ -103,6 +111,11 @@
             </details>
             <section id="decision" hidden></section>
             <form id="compose">
+              <div id="picture" hidden>
+                <canvas width="44" height="44" aria-hidden="true"></canvas>
+                <span data-t="pictureReady"></span>
+                <button type="button" data-label="pictureRemove" data-icon="close" class="icon"></button>
+              </div>
               <textarea id="prompt" rows="2" data-placeholder="message" autocomplete="off"></textarea>
               <select id="busyChoice" data-label="busyLabel" hidden>
                 <option value="join" data-t="busyJoin"></option>
@@ -111,6 +124,8 @@
                 <option value="fork" data-t="busyFork"></option>
               </select>
               <div class="bar">
+                <input type="file" id="pictureInput" accept="image/png,image/jpeg,image/webp" hidden />
+                <button type="button" class="icon" id="pictureChoose" data-label="pictureAdd" data-icon="image" hidden></button>
                 <button type="button" class="setting" id="model" aria-haspopup="dialog"><span></span></button>
                 <button type="button" class="setting" id="effort" aria-haspopup="dialog" hidden><span></span></button>
                 <button type="button" class="setting" id="permission" aria-haspopup="dialog"><span></span></button>
@@ -137,6 +152,17 @@
         </main>
       </div>
     </div>
+    <dialog id="inbox" aria-labelledby="inboxTitle">
+      <div class="row">
+        <h2 id="inboxTitle" data-t="inbox"></h2>
+        <button class="icon" data-label="close" data-icon="close" data-dismiss autofocus></button>
+      </div>
+      <p id="inboxStatus" role="status"></p>
+      <div id="inboxList"></div>
+      <button id="alerts" aria-pressed="false" aria-describedby="alertHint"></button>
+      <small id="alertHint"></small>
+      <small data-t="inboxShortcuts"></small>
+    </dialog>
     <dialog id="dialog">
       <form id="create">
         <h2 data-t="new"></h2>

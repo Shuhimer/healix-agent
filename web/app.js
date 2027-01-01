@@ -1,7 +1,7 @@
 import { settings, snapshot as modeSnapshot } from "./settings.js";
 import { activity as sessionActivity, denial, timeline } from "./feed.js";
-import { layout } from "./layout.js";
-import { completion } from "./completion.js";
+import { layout, inbox } from "./layout.js";
+import { completion, imageDraft } from "./completion.js";
 import { Wire } from "./wire.js";
 import { markdown } from "./markdown.js";
 import { seen } from "./text.js";
@@ -11,6 +11,7 @@ const terminalCommands = { en: JSON.parse(words.en.terminalCommands), ko: JSON.p
 let lang = navigator.language.startsWith("ko") ? "ko" : "en";
 const t = (k) => words[lang][k] ?? k;
 const icons = {
+  image: "M3 4h18v16H3zM3 16l5-5 5 5 3-3 5 5M16 8h1v1h-1z",
   plus: "M12 5v14M5 12h14",
   menu: "M3 6h18M3 12h18M3 18h18",
   close: "M5 5l14 14M19 5L5 19",
@@ -80,6 +81,22 @@ $("close").onclick = $("scrim").onclick = () => {
   $("menu").focus();
 };
 document.onkeydown = (e) => {
+  if (e.isComposing) return;
+  if (e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey && online && !document.querySelector("dialog[open]")) {
+    if (e.code === "KeyJ") {
+      e.preventDefault();
+      menu(false);
+      attention.open();
+    } else if (e.code === "KeyG" && focused) {
+      e.preventDefault();
+      menu(false);
+      $("findToggle").click();
+    } else if (e.code === "KeyK") {
+      e.preventDefault();
+      picker();
+      $("search").focus();
+    }
+  }
   if (e.key === "Escape") {
     menu(false);
     desk.cancelSplit?.();
@@ -238,6 +255,7 @@ async function reload(full = true, cursor) {
   } catch (err) {
     if (socket !== link || key !== generation) return;
     stale = true;
+    updateInbox();
     list();
     throw err;
   } finally {
@@ -303,6 +321,24 @@ const desk = layout($("desk"), t, {
   newSession: () => $("new").click(),
   visibility: () => queueMicrotask(visibility),
 });
+const attention = inbox(t, guarded(id => attach(id)));
+function updateInbox() {
+  // Keep the live directory independent of search and pagination. The
+  // event feed of an attached session is fresher than a concurrent poll.
+  const entries = new Map();
+  for (const row of live.values()) {
+    const status = group(row);
+    if (status === "busy" || status === "waiting")
+      entries.set(row.id, { ...row, status, count: Math.max(1, row.approvals || 0) });
+  }
+  for (const tab of tabs.values()) {
+    const current = tab.attention();
+    if (!current) continue;
+    if (current.status) entries.set(tab.id, current);
+    else entries.delete(tab.id);
+  }
+  attention.update([...entries.values()], online, stale);
+}
 function guarded(f) {
   return async (...args) => {
     const socket = link;
@@ -325,11 +361,14 @@ function status() {
   scheduleTabs();
 }
 function scheduleTabs() {
+  // Background pages can suspend animation frames while tasks keep running.
+  if (document.hidden && !$("workspace").hidden) updateInbox();
   if (!tabsFrame) tabsFrame = requestAnimationFrame(updateTabs);
 }
 function updateTabs() {
   cancelAnimationFrame(tabsFrame);
   tabsFrame = 0;
+  if (!$("workspace").hidden) updateInbox();
   desk.update(
     [...tabs.values()].map((v) => v.describe()),
     focused,
@@ -405,6 +444,7 @@ function placeholder() {
   blank.refresh();
 }
 function clearTabs() {
+  attention.reset();
   for (const view of tabs.values()) view.dispose();
   tabs.clear();
   sessions = [];
@@ -432,6 +472,9 @@ window.addEventListener("beforeunload", (e) => {
     e.returnValue = true;
   }
 });
+// A frame timestamp is shared across all panes. Stagger large replays,
+// but let a pane catch up after 240 ms even on a slow display.
+let paintedBurstAt = -1;
 function pane(sid, summary, watch = false) {
   const element = template.cloneNode(true);
   element.dataset.session = sid;
@@ -482,6 +525,10 @@ function pane(sid, summary, watch = false) {
   function canAct() {
     return !disposed && visible && online && attached && control && !!sid && hello?.role === "operator";
   }
+  const supportsImages = () => !!hello?.capabilities.includes("images") && typeof createImageBitmap === "function";
+  const imageAllowed = () => canAct() && supportsImages() &&
+    !active && !waiting.length && !question && !delivery.pending;
+  const image = imageDraft({ $, t, allowed: imageAllowed, sync, notice });
   const activity = sessionActivity(sid);
   const panel = $("activityPanel"), listBox = panel.querySelector("section"), find = panel.querySelector("input");
   const labels = { all:"activityAll", agents:"agents", jobs:"activityJobs", thought:"activityThinking",
@@ -685,7 +732,10 @@ function pane(sid, summary, watch = false) {
   find.oninput = paintActivity;
   element.addEventListener("keydown", e => {
     if (e.isComposing || disposed || !visible || !sid) return;
-    if (e.key === "Escape" && panel.open) {
+    if (e.key === "Escape" && !findBar.hidden && !element.querySelector("dialog[open]")) {
+      e.preventDefault();
+      toggleFind(false);
+    } else if (e.key === "Escape" && panel.open) {
       panel.open = false;
       draft.focus();
     } else if (e.ctrlKey && e.key.toLowerCase() === "o" && !waiting.length && !question) {
@@ -822,6 +872,8 @@ function pane(sid, summary, watch = false) {
     paintActivity();
     if (canAct() && (waiting.length || question)) panel.open = false;
     const view = !canAct();
+    image.sync(supportsImages(), !!delivery.pending);
+    $("findToggle").disabled = !sid;
     $("release").hidden = view;
     if (!visible || !attached || waiting.length || question) commands.reset();
     scheduleTabs();
@@ -835,7 +887,7 @@ function pane(sid, summary, watch = false) {
     draft.disabled = view;
     draft.readOnly = !!delivery.pending;
     $("send").disabled =
-      view || !!delivery.pending || !draft.value.trim() || !!question || waiting.length > 0;
+      view || !!delivery.pending || image.pending() || !draft.value.trim() || !!question || waiting.length > 0;
     $("stop").hidden = !active || view;
     choice.hidden = !active || view || !!question || !!waiting.length;
     choice.disabled = choice.hidden || !!delivery.pending;
@@ -881,6 +933,64 @@ function pane(sid, summary, watch = false) {
     feed.replaceChildren(e);
   }
   // Says what is left out, and returns whether all is shown.
+  // Search only this pane's retained rows; a match never subscribes to
+  // historical events, fetches a file or offers a decision.
+  const search = $("findChat"), findBar = $("findBar");
+  let match = null;
+  function findMatch(step = 0, jump = false) {
+    const query = search.value.trim().toLocaleLowerCase();
+    // Include the earlier page currently on screen even when its rows
+    // have aged out of the rolling timeline.
+    const rows = reading ? [...new Set([...reading.rows, ...records])] : records;
+    const hits = query ? rows.filter(row => [row.title, row.text].some(value =>
+      typeof value === "string" && value.toLocaleLowerCase().includes(query))) : [];
+    const current = hits.indexOf(match);
+    const at = current < 0 ? hits.length - 1 : (current + step + hits.length) % hits.length;
+    feed.querySelector(".find-match")?.classList.remove("find-match");
+    match = hits[at];
+    $("findCount").textContent = (at + 1) + " / " + hits.length;
+    $("findPrevious").disabled = $("findNext").disabled = !hits.length;
+    if (!match) return;
+    if (!mounted.has(match)) {
+      const index = records.indexOf(match);
+      if (index < 0) return;
+      const start = Math.max(0, index - limit + 1);
+      showPage(index >= records.length - limit ? null
+        : { rows: records.slice(start, start + limit), more: start > 0 || trimmed });
+    }
+    const row = mounted.get(match);
+    if (!row) return;
+    row.classList.add("find-match");
+    if (row.tagName === "DETAILS") row.open = true;
+    row.tabIndex = -1;
+    row.scrollIntoView({ block: "center", inline: "nearest" });
+    if (jump) row.focus({ preventScroll: true });
+  }
+  function toggleFind(open) {
+    findBar.hidden = !open;
+    $("findToggle").setAttribute("aria-expanded", String(open));
+    if (open) {
+      search.focus();
+      search.select();
+      findMatch();
+    } else {
+      feed.querySelector(".find-match")?.classList.remove("find-match");
+      match = null;
+      $("findToggle").focus();
+    }
+  }
+  $("findToggle").onclick = () => toggleFind(findBar.hidden);
+  $("findClose").onclick = () => toggleFind(false);
+  $("findPrevious").onclick = () => findMatch(-1);
+  $("findNext").onclick = () => findMatch(1);
+  search.oninput = () => { match = null; findMatch(); };
+  search.onkeydown = e => {
+    if (e.isComposing || e.key !== "Enter") return;
+    e.preventDefault();
+    findMatch(e.altKey ? 0 : e.shiftKey ? -1 : 1, e.altKey);
+  };
+  let taskFailed = false;
+
   function showDiff(parent, diff) {
     const pre = node("pre");
     const parts = seen(diff).split(/(?=^[-+])|(?<=\n)(?=[^-+])/m);
@@ -1264,8 +1374,14 @@ function pane(sid, summary, watch = false) {
   // every event, but avoid rebuilding the same window on every frame during
   // a burst. Interactive decisions and status changes bypass this delay.
   function paintFeed(now) {
-    if (burst >= 24 && now - painted < 120) frame = requestAnimationFrame(paintFeed);
-    else render();
+    if (burst >= 24) {
+      if (now - painted < 120 || (paintedBurstAt === now && now - painted < 240)) {
+        frame = requestAnimationFrame(paintFeed);
+        return;
+      }
+      paintedBurstAt = now;
+    }
+    render();
   }
   function render() {
     cancelAnimationFrame(frame);
@@ -1352,6 +1468,7 @@ function pane(sid, summary, watch = false) {
     if (e.kind === "client.control" && p.client !== hello.client_id) relinquish(p.controller);
     if (e.kind === "approval.requested" && p.id && !waiting.some((x) => x.id === p.id)) {
       waiting.push(p);
+      attention.notify("approval");
       drawChoice();
       sync();
     }
@@ -1361,6 +1478,7 @@ function pane(sid, summary, watch = false) {
       sync();
     }
     if (e.kind === "input.requested") {
+      if (!question || question.id !== p.id) attention.notify("question");
       question = p;
       drawChoice();
       sync();
@@ -1375,7 +1493,12 @@ function pane(sid, summary, watch = false) {
         // A queued task or the end of an input that joined the active
         // task does not change the target of a busy action.
         const id = e.task || p.id;
+        if (e.kind === "task.completed" || e.kind === "task.failed") {
+          taskFailed = e.kind === "task.failed";
+          attention.notify(taskFailed ? "failed" : "activityDone");
+        }
         if (id && ["running", "waiting_for_input", "waiting_for_approval"].includes(p.state)) {
+          taskFailed = false;
           updateTask(id);
         } else if (id === running && ["completed", "failed", "interrupted", "cancelled", "paused"].includes(p.state)) {
           updateTask("");
@@ -1581,6 +1704,7 @@ function pane(sid, summary, watch = false) {
     if (!canAct() || composing || $("send").disabled) return;
     const prompt = draft.value.trim();
     const key = epoch;
+    if (image.data() && (!imageAllowed() || prompt.startsWith("/"))) return notice(t("picturePrompt"));
     if (await commands.submit(prompt)) return;
     if (key === epoch && canAct() && !$("send").disabled && draft.value.trim() === prompt) await send(prompt);
   });
@@ -1588,6 +1712,7 @@ function pane(sid, summary, watch = false) {
     if (row?.id !== attempt.task || row.session !== attempt.session) return false;
     if (attempt === delivery) {
       attempt.uncertain = false;
+      if (attempt.imageRevision === image.revision()) image.clear();
       if (draft.value === attempt.input) draft.value = "";
       attempt.input = "";
     }
@@ -1603,6 +1728,10 @@ function pane(sid, summary, watch = false) {
   }
 
   async function send(prompt) {
+    if (image.pending() || (image.data() && (!imageAllowed() || prompt !== draft.value.trim() || prompt.startsWith("/")))) {
+      notice(t("picturePrompt"));
+      return false;
+    }
     if (delivery.uncertain && delivery.input.trim() === draft.value.trim() && !confirm(t("duplicate"))) return false;
     const action = active ? choice.value : "queue";
     const target = running;
@@ -1610,7 +1739,9 @@ function pane(sid, summary, watch = false) {
     if (action === "fork" && !space()) return false;
     const request = crypto.randomUUID();
     const socket = link, key = epoch;
-    const attempt = (delivery = { pending: true, input: draft.value, session: sid, task: "tsk_" + request });
+    const attempt = (delivery = {
+      pending: true, imageRevision: image.revision(), input: draft.value, session: sid, task: "tsk_" + request,
+    });
     let submitting = false;
     if (reading) showPage(null);
     const pending = setTimeout(() => {
@@ -1632,6 +1763,7 @@ function pane(sid, summary, watch = false) {
         } else if (result.task !== target) throw new Error();
       }
       const body = { session: attempt.session, prompt };
+      if (image.data()) body.images = [{ name: "[Image #1]", data: image.data() }];
       if (hello.capabilities.includes("tasks.join")) body.join = action === "join";
       submitting = true;
       const row = await socket.submit(body, request);
@@ -1694,7 +1826,14 @@ function pane(sid, summary, watch = false) {
     rearm,
     trim,
     summary: () => current,
-    dirty: () => !!(draft.value || delivery.pending || typed.size),
+    attention: () => {
+      if (!sid || !attached) return null;
+      const count = waiting.length + Number(!!question);
+      const status = count ? (waiting.length ? "approval" : "question")
+        : active || current?.agents || current?.processes ? "busy" : taskFailed ? "failed" : "";
+      return { ...current, id: sid, status, count: count || 1 };
+    },
+    dirty: () => !!(draft.value || image.data() || image.pending() || delivery.pending || typed.size),
     describe: () => ({
       id: sid,
       element,
@@ -1750,6 +1889,7 @@ function pane(sid, summary, watch = false) {
     dispose() {
       const previous = sub;
       disposed = true;
+      image.clear();
       disconnect();
       clearTimeout(arming);
       cancelAnimationFrame(activityFrame);
@@ -1782,6 +1922,7 @@ function post(path) {
 }
 function signIn(message = "") {
   if (message === "ended") clearTabs();
+  document.title = "HEALIX";
   $("workspace").hidden = true;
   $("auth").hidden = false;
   $("error").textContent = message && t(message);
@@ -1794,6 +1935,7 @@ function lock() {
   clearTimeout(refresh);
   clearInterval(poll);
   poll = null;
+  $("inbox").close();
   $("dialog").close();
   $("files").close();
   menu(false);

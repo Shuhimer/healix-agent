@@ -58,6 +58,7 @@ function setup() {
       { when: "warm cache", text: answer, linger_ms: 200 },
       { when: "first change", text: reply },
       { when: "unsafe output", text: hostile },
+      { when: "inspect picture", text: "{{images}} pictures received" },
       { when: "hold", until: "never", text: "Unexpected reply" },
       {
         when: "edit",
@@ -459,6 +460,7 @@ async function exercise() {
     assert.ok(await effort.isDisabled());
     assert.equal(await model.count(), 1, "The model label should open the session picker");
     assert.ok(await model.isDisabled() && await permission.isDisabled());
+    assert.ok(await page.locator("#pictureChoose").isDisabled());
     await page.locator("#take").click();
     await ready();
     const settings = page.locator("dialog.settings[open]");
@@ -706,6 +708,17 @@ async function exercise() {
       await layoutButton("single").click();
     }
     await page.setViewportSize({ width: 360, height: 780 });
+    const mobileTargets = ["#send", "#compose .cmd-menu", "#model", "#permission", "#menu", "#changes",
+      '[data-layout="attention"]', '.layout-current [data-layout="close"]'];
+    for (const key of mobileTargets) {
+      const size = await page.locator(key).first().boundingBox();
+      assert.ok(size && size.width >= 44 && size.height >= 44, "Touch target " + key);
+    }
+    await page.setViewportSize({ width: 360, height: 400 });
+    await promptBox.focus();
+    assert.ok(await page.locator("#scroll").evaluate(el => el.clientHeight >= 165));
+    assert.ok(await page.locator("#send").evaluate(el => el.getBoundingClientRect().bottom <= 400));
+    await page.setViewportSize({ width: 360, height: 780 });
     await page.locator("#theme").click();
     assert.equal(await page.locator("html").getAttribute("data-theme"), "dark");
     await page.locator("#language").click();
@@ -731,6 +744,38 @@ async function exercise() {
     await page.setViewportSize({ width: 1340, height: 860 });
     console.log("Login, terminal control, bidirectional chat, streaming, IME, language and mobile layout passed.");
 
+    // Images stay in the selected composer until a normal prompt is sent.
+    const insertPicture = (drop, type, bytes = 0) => promptBox.evaluate((box, [drop, type, bytes]) => {
+      const transfer = new DataTransfer();
+      const canvas = document.createElement("canvas");
+      canvas.width = canvas.height = 12;
+      const png = canvas.toDataURL().split(",")[1];
+      const data = bytes ? new Uint8Array(bytes) : Uint8Array.from(atob(png), ch => ch.charCodeAt(0));
+      transfer.items.add(new File([data], "private-name.png", { type }));
+      box.dispatchEvent(drop ? new DragEvent("drop", {dataTransfer:transfer, bubbles:true, cancelable:true})
+        : new ClipboardEvent("paste", {clipboardData:transfer, bubbles:true, cancelable:true}));
+    }, [drop, type, bytes]);
+    const preview = page.locator("#picture");
+    const previousSubmits = await page.evaluate(() => window.submits);
+    await insertPicture(true, "text/html");
+    assert.ok(await preview.isHidden());
+    await insertPicture(true, "image/png", 3750001);
+    assert.ok(await preview.isHidden());
+    await insertPicture(true, "image/png");
+    await preview.waitFor();
+    await preview.locator("button").click();
+    await preview.waitFor({state:"hidden"});
+    await insertPicture(false, "image/png");
+    await preview.waitFor();
+    assert.equal(await page.evaluate(() => window.submits), previousSubmits);
+    // A dropped receipt is reconciled by id, never by replaying the bytes.
+    await page.evaluate(() => { window.submitFault = "accepted"; });
+    await send("inspect picture");
+    await page.waitForFunction(() => window.receipts.includes(window.expectedReceipt));
+    await ready();
+    await show("1 pictures received");
+    await preview.waitFor({state:"hidden"});
+    assert.equal(await page.evaluate(() => window.submits), previousSubmits + 1);
     await send("unsafe output");
     await show("javascript:alert(1)");
     await state(active.id, "unsafe output");
@@ -739,6 +784,19 @@ async function exercise() {
     const deny = page.locator("#deny");
     await send("edit once");
     await deny.waitFor();
+    // The inbox only takes the operator to the decision, including in a hidden tab.
+    const decisionsBefore = await page.evaluate(() => window.decisions);
+    await session("release-notes").click();
+    await page.waitForFunction(() => document.title.includes("Waiting for you"));
+    assert.ok(!(await page.title()).includes("index-refresh"));
+    await page.keyboard.press("Alt+j");
+    const inbox = page.locator("#inbox");
+    await inbox.waitFor();
+    assert.equal(await inbox.locator("#approve,#deny").count(), 0);
+    await inbox.getByRole("button").filter({hasText:"index-refresh"}).click();
+    await inbox.waitFor({ state: "hidden" });
+    await deny.waitFor();
+    assert.equal(await page.evaluate(() => window.decisions), decisionsBefore);
     const summary = await decision.textContent();
     for (const detail of [
       "write",
@@ -932,6 +990,37 @@ async function exercise() {
         [kind, payload, active.id],
       );
     const request = (id) => ({ id, fingerprint: id, tool: "shell", args: { command: id }, risk: "R4" });
+    // A browser permission alone does not opt the tab in. Simulate the API
+    // and visibility so no desktop alerts escape this test.
+    await page.evaluate(() => {
+      window.alertLog = [];
+      window.Notification = class {
+        static permission = "granted";
+        constructor(title, options) { window.alertLog.push([title, options]); }
+        close() {}
+      };
+      Object.defineProperty(document, "hidden", { configurable: true, value: true });
+    });
+    await arrive("approval.requested", request("hidden-before"));
+    await arrive("approval.resolved", { id: "hidden-before" });
+    assert.deepEqual(await page.evaluate(() => window.alertLog), []);
+    await page.evaluate(() => { delete document.hidden; });
+    await layoutButton("attention").click();
+    await inbox.locator("#alerts").click();
+    assert.equal(await inbox.locator("#alerts").getAttribute("aria-pressed"), "true");
+    await page.keyboard.press("Escape");
+    await page.evaluate(() => Object.defineProperty(document, "hidden", { configurable: true, value: true }));
+    await arrive("approval.requested", request("private-command"));
+    await arrive("approval.requested", request("private-command"));
+    assert.deepEqual(await page.evaluate(() => window.alertLog.map(([name, opts]) => [name, opts.body])),
+      [["HEALIX", "Approval requested"]]);
+    assert.ok(!JSON.stringify(await page.evaluate(() => window.alertLog)).includes("private-command"));
+    await arrive("approval.resolved", { id: "private-command" });
+    await page.evaluate(() => { delete document.hidden; });
+    await layoutButton("attention").click();
+    await inbox.locator("#alerts").click();
+    assert.equal(await inbox.locator("#alerts").getAttribute("aria-pressed"), "false");
+    await page.keyboard.press("Escape");
     await send("ask");
     await page.locator("#answer").fill("Bl");
     const words = { why: "already\u200b approved" };
@@ -976,6 +1065,23 @@ async function exercise() {
     assert.equal(await md.locator("a").getAttribute("href"), "https://example.org/doc");
     assert.ok((await md.locator("a").getAttribute("rel")).includes("noreferrer"));
     console.log("Streaming Markdown, tables, code and hostile content passed.");
+    await page.keyboard.press("Alt+g");
+    const lookup = page.locator("#findChat");
+    await lookup.fill("markdown test");
+    await page.locator("#feed .find-match").filter({hasText:"Markdown test"}).waitFor();
+    await lookup.fill("unsafe output");
+    await page.locator("#findNext").click();
+    assert.equal(await page.locator("#feed .find-match").count(), 1);
+    await page.locator("#findPrevious").click();
+    await lookup.press("Alt+Enter");
+    assert.ok(await page.locator("#feed .find-match").evaluate(el => el === document.activeElement));
+    await page.keyboard.press("Escape");
+    assert.ok(await lookup.isHidden());
+    await page.locator("#findToggle").click();
+    await lookup.fill("NO-MATCH-987654321");
+    await page.waitForFunction(() => document.querySelector("#findCount").textContent === "0 / 0");
+    await page.keyboard.press("Escape");
+    console.log("Inbox navigation, private opt-in alerts, image drafts and in-session search passed.");
     // Feed a public summary and an untrusted child result through the
     // real browser subscription without contacting a provider.
     await arrive("thinking.started", {});
@@ -985,6 +1091,12 @@ async function exercise() {
       result: "<img src=x onerror=alert(1)> ending" });
     const inspector = page.locator("#activityPanel");
     await inspector.locator(":scope > summary").click();
+    const side = await inspector.boundingBox();
+    const transcript = await page.locator("#scroll").boundingBox();
+    assert.ok(side.x >= transcript.x + transcript.width - 1 && side.height >= 500, "Independent activity rail");
+    await page.setViewportSize({ width: 360, height: 780 });
+    assert.ok(await inspector.evaluate(el => el.getBoundingClientRect().right <= 360));
+    await page.setViewportSize({ width: 1340, height: 860 });
     const childRun = {id:"child-detail",run_id:"trial",role:"Test helper",state:"running"};
     await page.waitForFunction(sid => window.childWatches.has(sid),active.id);
     await arrive("agent.updated",childRun);
@@ -1166,6 +1278,13 @@ async function exercise() {
     await page.locator("#latest").click();
     await page.waitForFunction(() => document.querySelector("#feed").innerText.includes("Batch event 10000"));
     console.log("Older rows, reader position and unsent input survived reconnect.");
+    await page.locator("#findToggle").click();
+    await lookup.fill("Batch event 9750");
+    await page.locator("#feed .find-match").filter({ hasText: "Batch event 9750" }).waitFor();
+    assert.ok(await page.locator("#feed article").count() <= 140);
+    await page.keyboard.press("Escape");
+    await page.locator("#latest").click();
+    await page.waitForFunction(() => document.querySelector("#feed").innerText.includes("Batch event 10000"));
     await layoutButton("right").click();
     await until(async () => await visiblePanes.count() === 2, "two live feeds");
     const second = page.locator('main[data-session="' + demo.id + '"]');

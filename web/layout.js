@@ -1,6 +1,7 @@
 import { seen } from "./text.js";
 
 const paths = {
+  attention: "M4 16h16l-2-3V9a6 6 0 0 0-12 0v4zM10 19a2 2 0 0 0 4 0",
   open: "M4 6h16M4 12h16M4 18h16",
   new: "M12 5v14M5 12h14",
   close: "M6 6l12 12M6 18 18 6",
@@ -354,4 +355,128 @@ export function layout(root, t, callbacks) {
       columns.show(false);
     },
   };
+}
+
+// Only the session's own decision card can accept or decline a request.
+// The inbox is a directory; tab titles and OS alerts get fixed labels only.
+export function inbox(t, navigate) {
+  const byId = id => document.getElementById(id);
+  const dialog = byId("inbox"), list = byId("inboxList"), toggle = byId("alerts");
+  const trigger = action(document.querySelector(".layout-controls"), "attention", open);
+  trigger.setAttribute("aria-haspopup", "dialog");
+  trigger.setAttribute("aria-controls", "inbox");
+  trigger.setAttribute("aria-keyshortcuts", "Alt+J");
+  const count = add(trigger, "b", "layout-badge");
+  let rows = [], connected = false, enabled = false, generation = 0, latest, lastDraw;
+  const available = () => window.isSecureContext && typeof window.Notification === "function";
+
+  function alerts() {
+    toggle.disabled = !available() || Notification.permission === "denied";
+    toggle.setAttribute("aria-pressed", String(enabled));
+    toggle.textContent = t(enabled ? "alertsOff" : "alertsOn");
+    byId("alertHint").textContent = t(toggle.disabled ? "alertsUnavailable" : "alertsHint");
+  }
+  function silence() {
+    latest?.close();
+    latest = undefined;
+  }
+  function reset() {
+    generation++;
+    enabled = false;
+    silence();
+    dialog.close();
+    list.replaceChildren();
+    lastDraw = undefined;
+    rows = [];
+    document.title = "HEALIX";
+  }
+  toggle.onclick = async () => {
+    const revision = generation;
+    toggle.disabled = true;
+    try {
+      if (enabled) {
+        enabled = false;
+        silence();
+      } else {
+        const permission = Notification.permission === "default"
+          ? await Notification.requestPermission() : Notification.permission;
+        if (revision === generation) enabled = permission === "granted";
+      }
+      alerts();
+    } catch {
+      toggle.disabled = true;
+      byId("alertHint").textContent = t("alertsUnavailable");
+    }
+  };
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) silence();
+  });
+  function notify(key) {
+    if (!enabled || !document.hidden || !available() || Notification.permission !== "granted") return;
+    try {
+      silence();
+      latest = new Notification("HEALIX", { body: t(key), tag: "healix", silent: true });
+      latest.onclick = () => window.focus();
+    } catch {
+      // Some mobile browsers expose the API but cannot construct a notification.
+      enabled = false;
+      alerts();
+      byId("alertHint").textContent = t("alertsUnavailable");
+    }
+  }
+
+  function open() {
+    draw();
+    alerts();
+    dialog.showModal();
+  }
+  function draw() {
+    // Leave focused controls in place across directory polls and typing.
+    const revision = JSON.stringify([connected, document.documentElement.lang,
+      rows.map(s => [s.id, s.status, s.count, s.name, s.workspace, s.controller])]);
+    if (revision === lastDraw) return;
+    lastDraw = revision;
+    const selected = document.activeElement?.dataset.sessionId;
+    let restore;
+    const frag = document.createDocumentFragment();
+    if (!rows.length) add(frag, "p", "").textContent = t("inboxEmpty");
+    for (const entry of rows) {
+      const button = add(frag, "button", "inbox-session");
+      button.dataset.sessionId = entry.id;
+      button.dataset.state = entry.status;
+      button.disabled = !connected;
+      add(button, "small", "").textContent = [t(entry.status), entry.count > 1 && String(entry.count)]
+        .filter(Boolean).join(" · ");
+      add(button, "strong", "").textContent = seen(entry.name || entry.id);
+      add(button, "small", "").textContent = [seen(entry.workspace), seen(entry.id).slice(-8),
+        entry.controller && t("controller") + " " + seen(entry.controller)].filter(Boolean).join(" · ");
+      button.onclick = () => {
+        if (!connected) return;
+        dialog.close();
+        navigate(entry.id);
+      };
+      if (selected === entry.id) restore = button;
+    }
+    list.replaceChildren(frag);
+    if (selected) (restore || dialog.querySelector("[data-dismiss]")).focus({ preventScroll: true });
+  }
+  function update(items, online, stale) {
+    connected = online && !stale;
+    const pending = items.filter(s => s.status !== "busy");
+    const working = items.length - pending.length;
+    const failed = pending.filter(s => s.status === "failed").length;
+    const n = pending.reduce((total, row) => total + row.count, 0);
+    count.hidden = !n;
+    count.textContent = n ? String(n) : "";
+    label(trigger, t("inbox") + (n ? " · " + n : "") + " (Alt+J)");
+    const state = !online ? t("disconnected") : stale ? t("stale")
+      : [n > failed && n - failed + " " + t("waiting"), failed && failed + " " + t("failed"),
+          working && working + " " + t("busy")].filter(Boolean).join(" · ");
+    const title = ["HEALIX", state].filter(Boolean).join(" · ");
+    if (document.title !== title) document.title = title;
+    byId("inboxStatus").textContent = state || t("idle");
+    rows = pending.concat(items.filter(s => s.status === "busy"));
+    if (dialog.open) draw();
+  }
+  return { open, update, notify, reset };
 }

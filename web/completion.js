@@ -521,3 +521,94 @@ export function completion({ draft, form, t, context, action, catalog = () => ({
   }
   return { input, key, submit, reset };
 }
+
+// A single unsent image stays in this composer. The server validates the
+// original bytes again, enforces the session's budget and checks the model.
+export function imageDraft({ $, t, allowed, sync, notice }) {
+  const input = $("pictureInput"), preview = $("picture"), picker = $("pictureChoose");
+  const canvas = preview.querySelector("canvas"), remove = preview.querySelector("button");
+  const draft = $("prompt");
+  let data = "", loading = false, generation = 0;
+  function clear() {
+    generation++;
+    if (!loading && !data) return;
+    data = input.value = "";
+    loading = false;
+    preview.hidden = true;
+    canvas.getContext("2d").clearRect(0, 0, 44, 44);
+  }
+  async function add(files) {
+    if (!allowed()) return notice(t("picturePrompt"));
+    const file = files[0];
+    if (loading || data || files.length !== 1 || !file.size || file.size > 3750000 ||
+        !["image/png", "image/jpeg", "image/webp"].includes(file.type)) return notice(t("pictureType"));
+    const revision = ++generation;
+    loading = true;
+    sync();
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const ascii = (at, n) => String.fromCharCode(...bytes.slice(at, at+n));
+      const valid = file.type === "image/png" ? ascii(0, 8) === "\x89PNG\r\n\x1a\n"
+        : file.type === "image/jpeg" ? ascii(0, 3) === "\xff\xd8\xff"
+        : ascii(0, 4) === "RIFF" && ascii(8, 4) === "WEBP";
+      if (!valid) throw new Error();
+      const bitmap = await createImageBitmap(file, { resizeWidth: 44, resizeHeight: 44 });
+      try {
+        if (revision !== generation || !allowed()) return;
+        canvas.getContext("2d").drawImage(bitmap, 0, 0);
+      } finally {
+        bitmap.close();
+      }
+      const parts = [];
+      for (let i = 0; i < bytes.length; i += 8192) parts.push(String.fromCharCode(...bytes.subarray(i, i + 8192)));
+      data = btoa(parts.join(""));
+      preview.hidden = false;
+      notice();
+      draft.focus();
+    } catch {
+      if (revision === generation) notice(t("pictureType"));
+    } finally {
+      if (revision === generation) {
+        loading = false;
+        sync();
+      }
+    }
+  }
+  picker.onclick = () => {
+    if (allowed()) input.click();
+  };
+  input.onchange = () => {
+    if (input.files.length) add(Array.from(input.files));
+    input.value = "";
+  };
+  remove.onclick = () => {
+    clear();
+    sync();
+    draft.focus();
+  };
+  draft.onpaste = e => {
+    if (!e.clipboardData?.files.length) return;
+    e.preventDefault();
+    add(e.clipboardData.files);
+  };
+  const compose = $("compose");
+  compose.ondragover = e => {
+    if (e.dataTransfer?.types.includes("Files")) e.preventDefault();
+  };
+  compose.ondrop = e => {
+    if (!e.dataTransfer?.files.length) return;
+    e.preventDefault();
+    add(e.dataTransfer.files);
+  };
+  return {
+    clear,
+    pending: () => loading,
+    revision: () => generation,
+    data: () => data,
+    sync(supported, pending) {
+      picker.hidden = !supported;
+      picker.disabled = !allowed() || loading || !!data;
+      remove.disabled = pending;
+    },
+  };
+}

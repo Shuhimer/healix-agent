@@ -3664,6 +3664,43 @@
     ]
   },
   {
+    "id": "A-80",
+    "title": "Review active web sessions and search chat history",
+    "description": "Keep requests visible across sessions and support image drafts on mobile and desktop.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [],
+    "status": "implemented",
+    "acceptance": [
+      "Navigate to pending requests without making decisions",
+      "Search loaded messages by keyboard and keep chat visible on narrow screens",
+      "Keep alert content generic and require explicit sending of an image draft"
+    ],
+    "tests": [
+      "crates/server/tests/tasks.rs::approvals_are_bound_to_the_reviewed_operation"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu",
+      "node scripts/web-browser.cjs target/debug/healix"
+    ],
+    "files": [
+      "web/app.js",
+      "web/layout.js",
+      "web/layout.css",
+      "web/completion.js",
+      "web/index.html",
+      "scripts/web-browser.cjs"
+    ],
+    "limitations": [
+      "Notifications depend on browser support. The browser test simulates notification permission and delivery."
+    ],
+    "evidence": [
+      "Before the change Chromium found no session inbox, image draft or message search. The Linux browser suite passed with the updated assets and a mock model."
+    ]
+  },
+
+  {
     "id": "A-70",
     "title": "Prepare a one-use approval shortcut",
     "description": "Separate the choice of eligible checks from actual activation.",
