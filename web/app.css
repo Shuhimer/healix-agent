@@ -941,3 +941,13 @@ body {
 #recoveries {
   margin-top: 8px;
 }
+/* With the keyboard and a health warning visible, keep the workspace
+   title, menu and warning. Restore the tab strip when the editor blurs. */
+@media (max-width: 760px) and (max-height: 520px) {
+  #connection:not([hidden]) ~ #workspace:has([data-part="prompt"]:focus) .layout-bar {
+    display: none;
+  }
+  #connection:not([hidden]) ~ #workspace:has([data-part="prompt"]:focus) .layout-panes {
+    grid-row: 2;
+  }
+}
