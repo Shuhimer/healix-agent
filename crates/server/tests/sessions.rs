@@ -62,6 +62,10 @@ async fn one_controller_many_observers() {
         (link(&s, "a", Role::Operator).await, link(&s, "b", Role::Operator).await, link(&s, "o", Role::Observer).await);
     let sid = id(&act(&a, "session.create", json!({"cwd": h.a()})).await);
     get(&a, "session.attach", json!({"session": sid, "mode": "interactive"})).await;
+    let mine = get(&a, "session.list", json!({"live":true})).await;
+    assert_eq!(mine["rows"][0]["controlled_by_me"], true);
+    let observed = get(&o, "session.list", json!({"live":true})).await;
+    assert_eq!(observed["rows"][0]["controlled_by_me"], false);
     // Refused, not silently taken over.
     let r = b.get("session.attach", json!({"session": sid, "mode": "interactive"})).await;
     assert_eq!(code_of(r), code::CONTROLLED);
@@ -82,6 +86,8 @@ async fn one_controller_many_observers() {
     assert_eq!(code_of(o.get("no.such", json!({})).await), code::NO_METHOD);
     // Explicit takeover, then the former controller is refused.
     act(&b, "session.control", json!({"session": sid, "takeover": true})).await;
+    let lost = get(&a, "session.list", json!({"live":true})).await;
+    assert_eq!(lost["rows"][0]["controlled_by_me"], false);
     assert_eq!(code_of(a.act("task.submit", json!({"session": sid, "prompt": "x"})).await), code::CONTROLLED);
     assert_eq!(get(&a, "client.list", json!({"session": sid})).await.as_array().unwrap().len(), 3);
     act(&b, "session.release", json!({"session": sid})).await;
@@ -726,6 +732,11 @@ async fn history_pages_filter_before_limiting_and_include_old_sessions() {
             [],
         )
         .unwrap();
+    let name_only = get(&reader, "session.list", json!({"page":true,"search":"/A"})).await;
+    assert!(name_only["rows"].as_array().unwrap().is_empty());
+    let by_folder = get(&reader, "session.list", json!({"page":true,"search":"/A","search_workspace":true})).await;
+    assert_eq!(by_folder["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(by_folder["rows"][0]["id"], "a");
     let p = json!({"page":true,"search":"검토","limit":1});
     let first = get(&reader, "session.list", p.clone()).await;
     assert_eq!(first["rows"][0]["id"], "b");

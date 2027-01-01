@@ -7,6 +7,9 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Retry a failed browser tab without submitting a prompt. Keep the reading
+  position on reconnect, page through older messages and search session
+  history on the daemon. Show delayed submissions and storage contention.
 - Show the workspace folder in chat titles, keep child timers advancing,
   and omit uncertain line counts. Render italics and visible link destinations
   in styled replies. Restore Ctrl+Z and fg for eligible npm launches.
@@ -16,6 +19,10 @@ versions follow [Semantic Versioning](https://semver.org/).
   an image before sending it from a phone or desktop.
 
 ### Fixed
+
+- Keep other web sessions accessible during database contention. Report
+  pending task outcomes and block automatic replay after a failed final
+  write when the local recovery marker survives.
 
 - Keep sentences and pasted text at approval prompts as drafts. Open the
   denial reason immediately with R and keep it tied to the current request.

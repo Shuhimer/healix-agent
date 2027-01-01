@@ -265,6 +265,8 @@ pub struct SessionSummary {
     pub model: Option<String>,
     pub permission: healix_core::config::Profile,
     pub controller: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controlled_by_me: Option<bool>,
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,

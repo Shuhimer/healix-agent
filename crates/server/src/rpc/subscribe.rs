@@ -2,6 +2,7 @@
 use super::Conn;
 use crate::server::{AttachMode, Server, lock};
 use anyhow::{Context, Result, bail};
+use healix_agent::grants;
 use healix_client::proto::{self, Filter, Role};
 use healix_core::config::Profile;
 use healix_core::i18n::Said;
@@ -156,7 +157,7 @@ impl Server {
             "tasks": self.tasks(&info.id, "active", 50)?, "steps": self.steps_or_none(&info.id),
             "agents": agents, "approvals": approvals,
             "question": lock(&self.questions).get(&info.id).map(|q| q.json()),
-            "approval_list": self.approval_list(&info.id)?,
+            "approval_list": grants::list_snapshot(&self.rt.db, &info.id)?.map_or(Value::Null, |l| grants::shown(&l)),
             "controller": lock(&self.leases).get(&info.id).map(|l| l.name.clone()),
             "permission": if info.planning { Profile::ReadOnly } else { info.profile }, "conversation_length": length,
         }))
@@ -260,10 +261,12 @@ impl Server {
                 let prompts = db.rows(sql, [id, proto::IMAGE])?;
                 most = prompts.iter().filter_map(|p| p["prompt"].as_str()).map(highest).max().unwrap_or(0).max(most);
             }
-            db.exec(
+            // The count above is complete. An omitted cache update only
+            // makes a later attach scan these messages again.
+            db.write_if_idle(|c| c.execute(
                 "UPDATE sessions SET pictures=max(pictures,?2), pictures_seq=max(coalesce(pictures_seq,0),?3) WHERE id=?1",
                 params![id, most as i64, last],
-            )?;
+            ))?;
         }
         Ok((most, now["n"].as_u64().unwrap_or(0)))
     }

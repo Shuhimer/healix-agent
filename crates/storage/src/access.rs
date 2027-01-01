@@ -94,6 +94,47 @@ impl Db {
         c
     }
 
+    /// Best-effort metadata only. Give short writes a chance to finish, but
+    /// do not queue a presence update behind a stalled task or an external
+    /// writer. The closure is invoked at most once, inside a transaction.
+    pub fn write_if_idle<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<Option<T>> {
+        crate::blocking_write(|| {
+            let start = Instant::now();
+            let conn = loop {
+                match self.conn.try_lock() {
+                    Ok(c) => break c,
+                    Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        if start.elapsed() >= Duration::from_millis(20) {
+                            return Ok(None);
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            };
+            // Only acquisition needs a shorter busy handler. Restore the
+            // ordinary writer deadline before any caller code can run.
+            let ms = conn.query_row("PRAGMA busy_timeout", [], |row| row.get::<_, u32>(0))?;
+            conn.busy_timeout(Duration::ZERO)?;
+            let acquired = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate);
+            conn.busy_timeout(Duration::from_millis(ms.into()))?;
+            let tx = match acquired {
+                Err(e)
+                    if matches!(
+                        e.sqlite_error_code(),
+                        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                    ) =>
+                {
+                    return Ok(None);
+                }
+                other => other?,
+            };
+            let value = f(&tx)?;
+            tx.commit()?;
+            Ok(Some(value))
+        })
+    }
+
     /// Read committed data. Inside a transaction use its connection instead.
     pub fn read<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T> {
         let conn = self.reader()?;

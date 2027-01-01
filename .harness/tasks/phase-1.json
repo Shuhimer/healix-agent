@@ -3917,6 +3917,46 @@
     ]
   },
   {
+    "id": "A-79",
+    "title": "Recover a browser tab and page through retained history",
+    "description": "Isolate a failed attachment and retain reading context across a reconnect without replaying actions.",
+    "phase": 1,
+    "priority": "P0",
+    "dependencies": [],
+    "status": "implemented",
+    "acceptance": [
+      "Retry only the failed attachment and guard pending submissions",
+      "Preserve the visible message and unsent draft on reconnect",
+      "Keep rendering bounded while paging older messages and searching workspaces",
+      "Invalidate obsolete controls after a transient lease loss or a fresh negative live snapshot"
+    ],
+    "tests": [
+      "crates/server/tests/sessions.rs::one_controller_many_observers",
+      "crates/server/tests/sessions.rs::history_pages_filter_before_limiting_and_include_old_sessions"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "node --test scripts/web-feed.mjs",
+      "node scripts/web-browser.cjs target/debug/healix",
+      "node sdk/generate.mjs --check"
+    ],
+    "files": [
+      "web/app.js",
+      "web/feed.js",
+      "web/wire.js",
+      "web/index.html",
+      "crates/server/src/server.rs",
+      "crates/agent/src/session.rs",
+      "crates/client/src/proto.rs"
+    ],
+    "limitations": [
+      "Older daemons can omit live lease hints and workspace matching. Earlier messages are subject to event retention. No real provider was contacted."
+    ],
+    "evidence": [
+      "Linux Chromium with mock data reproduced a failed reattach, a jump from scrollTop 1440 to 10918 and missing slow submission feedback. The fixture checks retry, paging, draft retention and scroll restoration by message."
+    ]
+  },
+  {
     "id": "A-77",
     "title": "Restore terminal job control and accurate session displays",
     "description": "Restore terminal job control and accurate session displays.",
@@ -3988,6 +4028,40 @@
     ],
     "evidence": [
       "Use isolated mock workspaces and synthetic autocomplete trees."
+    ]
+  },
+  {
+    "id": "A-78",
+    "title": "Isolate database stalls and protect failed final writes",
+    "description": "Keep other web sessions available during writer contention. Prevent automatic replay after losing a buffered terminal outcome.",
+    "phase": 1,
+    "priority": "P0",
+    "dependencies": [],
+    "status": "implemented",
+    "acceptance": [
+      "Attach and read a second web session during a blocked submission",
+      "Expose writer pressure without changing liveness checks",
+      "Require verification after loss of a marked task outcome"
+    ],
+    "tests": [
+      "crates/app/tests/web.rs::a_web_tab_can_attach_while_another_waits_to_submit",
+      "crates/app/tests/operations.rs::a_probe_asks_only_whether_the_daemon_lives",
+      "crates/server/src/tasks.rs::work_that_has_ended_is_recorded_and_not_done_again"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu"
+    ],
+    "files": [
+      "crates/server/src/tasks.rs",
+      "crates/server/src/hub.rs",
+      "crates/storage/src/access.rs"
+    ],
+    "limitations": [
+      "A disk that refuses the empty marker cannot preserve it."
+    ],
+    "evidence": [
+      "Red tests: tab attach timed out under BEGIN IMMEDIATE, loss of the in-memory buffer returned completed work to queued and a cancelled retry stayed eligible."
     ]
   }
 ]

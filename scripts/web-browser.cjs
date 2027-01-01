@@ -296,6 +296,18 @@ async function exercise() {
         }
         send(data) {
           const { method, params } = JSON.parse(data);
+          if (method === "session.list" && params.page) {
+            window.historySearch = params.search;
+            if (params.cursor) window.usedCursor = true;
+          }
+          if (method === "session.attach" && window.failAttach) {
+            window.failAttach--;
+            const id = JSON.parse(data).id;
+            setTimeout(() => this.dispatchEvent(new MessageEvent("message", {
+              data: JSON.stringify({ id, error: { code: -32603, message: "Temporary failure" } }),
+            })), 5);
+            return;
+          }
           if (method === "workspace.status") window.gitRequests.push(params.session);
           if (method === "task.submit") {
             window.submits++;
@@ -308,6 +320,13 @@ async function exercise() {
               window.expectedReceipt = "tsk_" + params.request_id.replace(/^req_/, "");
             }
             if (fault === "drop") return this.close();
+            if (fault === "locked") {
+              const id = JSON.parse(data).id;
+              window.releaseLocked = () => this.dispatchEvent(new MessageEvent("message", {
+                data: JSON.stringify({ id, error: { code: -32603, message: "database is locked: Error code 5" } }),
+              }));
+              return;
+            }
             if (fault === "reject") {
               const { id } = JSON.parse(data);
               const error = { code: -32001, message: "refused" };
@@ -371,6 +390,44 @@ async function exercise() {
             .get(id, text)?.state === expected,
         expected + " state for " + text,
       );
+    // A rejected attach is local to the tab. Both retry routes work even
+    // when the transport remains healthy. A retry never submits a prompt.
+    await page.evaluate(() => { window.failAttach = 2; });
+    await session("migration-plan").click();
+    await page.locator("#notice").getByText("Temporary failure").waitFor();
+    assert.ok(await promptBox.isDisabled());
+    await session("migration-plan").click();
+    await page.waitForFunction(() => window.failAttach === 0);
+    await page.locator("#retryTab").click();
+    await ready();
+    assert.equal(await page.evaluate(() => window.submits), 0);
+    await page.evaluate(() => {
+      const session = document.querySelector("main:has(#prompt)").dataset.session;
+      const sub = window.watches.get(session);
+      const event = {session, kind: "client.control", seq: 0, payload: {client: "other", controller: "other"}};
+      window.connection.dispatchEvent(new MessageEvent("message", {data: JSON.stringify({method:"event", params:{sub,event}})}));
+    });
+    await page.locator("#take").waitFor();
+    assert.ok(await promptBox.isDisabled(), "A transient control loss must immediately block typing");
+    await page.locator(".layout-tab [data-layout=close]").click();
+    console.log("Failed attach, reselect and explicit retry passed.");
+
+    db.exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<105)
+      INSERT INTO sessions(id,name,created_at,updated_at)
+      SELECT printf('past-%04d',i),printf('older-chat-%04d',i),'0001','0001' FROM n`);
+    await page.locator("#search").fill("older-chat-0001");
+    await session("older-chat-0001").waitFor();
+    assert.equal(await page.evaluate(() => window.historySearch), "older-chat-0001");
+    await page.locator("#search").fill("older-chat");
+    await page.locator("#sessions .more").click();
+    await session("older-chat-0001").waitFor();
+    assert.ok(await page.evaluate(() => window.usedCursor));
+    assert.equal(await page.locator(".session").count(), 105);
+    db.exec("DELETE FROM sessions WHERE id GLOB 'past-*'");
+    await page.locator("#search").fill("");
+    await session("retry-policy").waitFor();
+    console.log("Server search and older history pages passed.");
+
     // Discover a session from another workspace, even before opening a tab.
     const elsewhere = join(root, "other-directory");
     fs.mkdirSync(elsewhere);
@@ -420,24 +477,29 @@ async function exercise() {
     await send("/model");
     await selectSetting.selectOption("mock/second");
     await applySetting.click();
+    await settings.waitFor({ state: "hidden" });
     await until(async () => (await modelOf()) === "mock/second", "new model");
     await model.getByText("mock/second").first().waitFor();
     await send("/effort");
     await selectSetting.selectOption("xhigh");
     await applySetting.click();
+    await settings.waitFor({ state: "hidden" });
     await until(async () => (await rpc("session.get", {session:demo.id})).effort === "xhigh", "session effort");
     await effort.click();
     await selectSetting.selectOption("default");
     await applySetting.click();
+    await settings.waitFor({ state: "hidden" });
     await until(async () => (await rpc("session.get", {session:demo.id})).effort === null, "default effort");
     await permission.click();
     await selectSetting.selectOption("read_only");
     await applySetting.click();
+    await settings.waitFor({ state: "hidden" });
     await until(async () => (await rpc("session.get", {session:demo.id})).permission === "read_only", "read-only profile");
     await send("/permissions");
     await page.locator(".cmd-settings").click();
     await selectSetting.selectOption("interactive");
     await applySetting.click();
+    await settings.waitFor({ state: "hidden" });
     await until(async () => (await rpc("session.get", {session:demo.id})).permission === "interactive", "ask before edits");
     await model.click();
     await selectSetting.selectOption("mock/mock");
@@ -450,6 +512,7 @@ async function exercise() {
     await model.click();
     await selectSetting.selectOption("mock/mock");
     await applySetting.click();
+    await settings.waitFor({ state: "hidden" });
     await until(async () => (await modelOf()) === "mock/mock", "original model");
     assert.equal(await page.evaluate(() => window.submits), beforeSettings);
     console.log("Model and permission changes, observer guard, drafts and takeover passed.");
@@ -521,6 +584,7 @@ async function exercise() {
     await planPane.locator('[data-part="model"]').click();
     await selectSetting.selectOption("mock/second");
     await applySetting.click();
+    await settings.waitFor({ state: "hidden" });
     await until(async () => (await rpc("session.get", {session:"migration-plan"})).model === "mock/second", "second pane only");
     assert.equal(await modelOf(), "mock/mock");
     await visiblePanes.filter({hasText:"release-notes"}).locator('[data-part="prompt"]').click();
@@ -579,6 +643,14 @@ async function exercise() {
     await until(() => screen.includes("client.attached"), "terminal following the browser session");
     assert.ok(await page.locator("#model").textContent());
     assert.ok(await page.locator("#permission").textContent());
+    const beforeLock = await page.evaluate(() => (window.submitFault = "locked", window.submits));
+    await send("wait for the writer");
+    await page.locator("#submitProgress").waitFor();
+    assert.ok(await page.locator("#send").isDisabled());
+    await page.evaluate(() => window.releaseLocked());
+    await page.locator("#notice").filter({ hasText: "Storage is busy" }).waitFor();
+    assert.equal(await promptBox.inputValue(), "wait for the writer");
+    assert.equal(await page.evaluate(() => window.submits), beforeLock + 1);
     const initial = await page.evaluate(() => window.submits);
     await promptBox.fill("한글");
     await promptBox.evaluate((el) => {
@@ -1179,6 +1251,33 @@ async function exercise() {
     await page.waitForFunction(() => document.querySelector("#title").textContent.includes("retry-policy"));
     await ready();
     await measure(page, db, series.id);
+    await promptBox.fill("unsent, after reconnect");
+    await page.locator("#older").click();
+    const reading = await page.evaluate(() => {
+      const box = document.querySelector("#scroll");
+      box.scrollTop = 1200;
+      const row = Array.from(box.querySelectorAll("article")).find(el =>
+        el.getBoundingClientRect().bottom > box.getBoundingClientRect().top);
+      const result = { text: row.innerText, offset: row.getBoundingClientRect().top - box.getBoundingClientRect().top };
+      window.oldConnection = window.connection;
+      window.connection.close();
+      return result;
+    });
+    await page.waitForFunction(() => window.connection !== window.oldConnection);
+    await ready();
+    await page.waitForFunction(({text, offset}) => {
+      const box = document.querySelector("#scroll");
+      const row = Array.from(box.querySelectorAll("article")).find(el => el.innerText === text);
+      return row && Math.abs(row.getBoundingClientRect().top - box.getBoundingClientRect().top - offset) < 2;
+    }, reading);
+    assert.equal(await promptBox.inputValue(), "unsent, after reconnect");
+    await page.locator("#older").click();
+    await show("Batch event 9720");
+    assert.ok(await page.locator("#feed .message").count() <= 140);
+    await promptBox.fill("");
+    await page.locator("#latest").click();
+    await page.waitForFunction(() => document.querySelector("#feed").innerText.includes("Batch event 10000"));
+    console.log("Older rows, reader position and unsent input survived reconnect.");
     await layoutButton("right").click();
     await until(async () => await visiblePanes.count() === 2, "two live feeds");
     const second = page.locator('main[data-session="' + demo.id + '"]');

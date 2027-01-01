@@ -61,6 +61,7 @@ export interface SessionSummary {
   model: string | null;
   permission: Profile;
   controller: string | null;
+  controlled_by_me?: boolean | null;
   updated_at: string;
   effort?: string | null;
   effort_default?: string | null;

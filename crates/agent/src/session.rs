@@ -449,22 +449,24 @@ impl Sessions {
         all: bool,
         running: bool,
         cwd: Option<&str>,
-        search: &str,
+        search: (&str, bool),
     ) -> Result<Vec<SessionInfo>> {
+        let (search, search_workspace) = search;
         let range = if before.is_some() { "(updated_at,id) < (?1,?2)" } else { "1" };
         let sql = format!(
             "SELECT {} FROM sessions WHERE {range}
              AND (?3 OR (status='active' AND kind<>'subagent'))
              AND (NOT ?4 OR (status='active' AND state IN ('running','waiting_for_input','waiting_for_approval')))
              AND (?5 IS NULL OR workspace=?5)
-             AND (?6='' OR instr(lower(id),lower(?6)) OR instr(lower(name),lower(?6)) OR instr(lower(title),lower(?6)))
+             AND (?6='' OR instr(lower(id),lower(?6)) OR instr(lower(name),lower(?6)) OR instr(lower(title),lower(?6))
+                  OR (?8 AND instr(lower(workspace),lower(?6))))
              ORDER BY updated_at DESC,id DESC LIMIT ?7",
             Self::COLS
         );
         let (time, id) = before.unwrap_or_default();
         self.db.read(|c| {
             c.prepare_cached(&sql)?
-                .query_map(params![time, id, all, running, cwd, search, limit as i64], Self::map)?
+                .query_map(params![time, id, all, running, cwd, search, limit as i64, search_workspace], Self::map)?
                 .collect()
         })
     }

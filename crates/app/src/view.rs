@@ -784,6 +784,18 @@ pub fn versions(lang: Lang, remote: bool, own: &str, daemon: &str) -> String {
     lang.tf(key, &[("version", &clean(first)), ("other", &clean(other))])
 }
 
+pub(crate) fn writer_status(lang: Lang, storage: &Value) -> String {
+    lang.tf(
+        "said.writer_status",
+        &[
+            ("pending", &cell(&storage["pending"])),
+            ("outcomes", &cell(&storage["pending_outcomes"])),
+            ("busy", &cell(&storage["busy"])),
+            ("wait", &cell(&storage["max_write_wait_us"])),
+        ],
+    )
+}
+
 pub fn daemon(v: &Value, remote: bool) -> String {
     let r = &v["resources"];
     let ran = v["version"].as_str().unwrap_or("").to_string();
@@ -829,6 +841,11 @@ pub fn daemon(v: &Value, remote: bool) -> String {
                 ]
             )
         ));
+    }
+    let storage = &v["storage"];
+    if storage["pending_outcomes"].is_u64() {
+        s.push('\n');
+        s.push_str(&writer_status(screen(), storage));
     }
     // A newer daemon is no reason to put the older program in its place.
     if !remote && healix_core::version::newer(brand::version(), &ran) {

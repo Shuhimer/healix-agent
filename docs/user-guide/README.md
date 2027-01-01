@@ -558,6 +558,11 @@ further changes, at most five times. This takes at least one more request to the
 
 ## With a daemon
 
+Check `healix daemon status` for writer pressure and results waiting to
+be saved. If an interrupted task needs verification, check its changes
+before explicitly resuming. Do not submit the same prompt again while
+its receipt is uncertain.
+
 ```sh
 healix daemon start
 healix service install           # instead: starts by itself and after a crash
@@ -943,6 +948,20 @@ history. Search by name, folder or ID. **View** opens a session without
 claiming control. Running subagents appear with the parent conversation.
 A standalone server only knows its own live work. Old daemons can only
 show recent sessions.
+
+The browser searches the history on the daemon as you type. **Show more**
+loads the next page. A plus after the count means more history is available.
+Live sessions remain searchable independently of the history limit.
+Older daemons may only match the folder name for live sessions.
+
+If a tab fails to connect, select the session again or use **Reconnect this
+tab**. A reconnect keeps the draft and your place in the conversation while
+the page stays open. Choose **Show earlier messages** to read an older page.
+Beyond the recent window these are saved messages and final tool results,
+subject to retention. **Latest messages** returns to the live conversation.
+If a submission takes a while, wait for the server response. If storage is
+busy, check the session before sending again. A reconnect never replays
+an unanswered prompt or approval.
 
 Run `healix web` and enter the code printed in your terminal. On a headless
 machine use `--no-open` and open the address through a secure connection.

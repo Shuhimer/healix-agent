@@ -59,6 +59,20 @@ pub async fn check_for(app: &App, online: bool, purpose: Option<&str>) -> Value 
     r.add("system", "updates", "ok", crate::update::status(app, lang));
 
     let running = app.daemon_running().await;
+    // Do not start a daemon or let a stalled one block offline diagnostics.
+    if running {
+        let info = async {
+            let c = app.open_daemon(app.identity("doctor")).await.ok()?;
+            c.link.get("daemon.info", json!({})).await.ok()
+        };
+        if let Ok(Some(info)) = tokio::time::timeout(std::time::Duration::from_secs(2), info).await
+            && let Some(n) = info["storage"]["pending_outcomes"].as_u64()
+        {
+            let status = if n == 0 { "ok" } else { "warn" };
+            let row = r.row("storage", "writer", status, view::writer_status(lang, &info["storage"]));
+            row["pending_outcomes"] = json!(n);
+        }
+    }
     let web = if running { crate::web::status(app) } else { json!({"state":"off"}) };
     if web["state"] != "off" {
         r.add("system", "web", if web["state"] == "failed" { "warn" } else { "ok" }, crate::web::describe(&web));
