@@ -1308,3 +1308,6 @@ Use `healix task show TASK_ID` for the task itself. In the SDK, keep
 `HealixError.requestId` and call `client.requestStatus(id)` when the
 server advertises `request.status`. Check the session before resending
 anything. A browser draft can still correspond to work in progress.
+
+A backup waits briefly for active conversation cleanup. If it still
+reports busy, let cleanup finish before starting another backup.

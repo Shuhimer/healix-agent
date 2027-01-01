@@ -222,3 +222,7 @@ for writer admission before recovery. Check for another writer, its
 transaction lifetime, disk space and directory permissions. Never remove
 a live lock file, WAL or shared memory. Check request receipts on the
 same daemon before repeating a change.
+
+Backups allow up to one second for an active transcript deletion to
+release its lock before taking a snapshot. If a backup still reports
+busy, let cleanup finish and retry the backup. Leave the lock file intact.

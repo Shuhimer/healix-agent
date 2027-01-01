@@ -4251,6 +4251,7 @@
       "crates/storage/tests/contention.rs::backup_copies_committed_rows_while_a_writer_is_open",
       "crates/storage/tests/contention.rs::status_distinguishes_current_writer_pressure_from_past_contention",
       "crates/storage/tests/contention.rs::wal_sample_is_available_without_a_checkpoint_or_a_writer",
+      "crates/storage/src/hybrid.rs::a_backup_waits_for_an_in_progress_cleanup_before_copying",
       "crates/storage/src/hybrid.rs::backup_pin_defers_cleanup_until_external_messages_are_copied",
       "crates/server/src/rpc/control.rs::a_brief_lease_lookup_is_not_a_change_of_controller",
       "crates/server/tests/grants.rs::an_answer_cannot_cross_an_attempt_or_a_session_lease",
@@ -4278,6 +4279,7 @@
       "Other database handles and processes still contend through SQLite. A current writer cannot be preempted. Old programs do not honor backup pins."
     ],
     "evidence": [
+      "An exclusive cleanup pin caused backup to fail immediately on Linux. The new test verifies that a backup waits through a 50 ms overlap and copies the exact message.",
       "Two of 24 local mock SDK runs saw a false task change. A 40 ms lease lookup reproduced it in a server test. Acquiring all guards before the decision allows the denial exactly once.",
       "Before the change a backup timed out behind an open writer, current failure age was unavailable, and replacing a live lease owner could still allow a remembered approval.",
       "On Linux, a temporary WAL database returned a backup containing only the committed value while a write remained open. Both queue saturation tests passed in 100 consecutive runs."
