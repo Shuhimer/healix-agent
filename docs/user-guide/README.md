@@ -558,6 +558,11 @@ further changes, at most five times. This takes at least one more request to the
 
 ## With a daemon
 
+Check `healix daemon status` for writer pressure and results waiting to
+be saved. If an interrupted task needs verification, check its changes
+before explicitly resuming. Do not submit the same prompt again while
+its receipt is uncertain.
+
 ```sh
 healix daemon start
 healix service install           # instead: starts by itself and after a crash

@@ -131,11 +131,18 @@ impl Server {
     }
 
     pub fn approvals(&self, pending: bool) -> Result<Vec<Value>> {
-        let _ = self.rt.db.approval_status("");
-        let rows = self.rt.db.rows(
-            "SELECT * FROM approvals WHERE status='pending' OR NOT ?1 ORDER BY status='pending' DESC, requested_at DESC LIMIT 500",
-            [pending],
-        )?;
+        let rows = if pending {
+            // A snapshot never needs to update the expiry of every request.
+            self.rt.db.rows(
+                "SELECT * FROM approvals WHERE status='pending' AND expires_at>?1 ORDER BY requested_at DESC LIMIT 500",
+                [healix_core::now()],
+            )?
+        } else {
+            let _ = self.rt.db.approval_status("");
+            self.rt
+                .db
+                .rows("SELECT * FROM approvals ORDER BY status='pending' DESC, requested_at DESC LIMIT 500", [])?
+        };
         Ok(rows.into_iter().map(|a| self.approval_json(a)).collect())
     }
 

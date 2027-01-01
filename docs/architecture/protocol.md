@@ -394,6 +394,9 @@ after reconnect or lag. Replace any preview with the complete
 subscribing from there shows everything that came later. With
 `without_steps` its `events` leave out `steps.changed` and calls that changed
 steps without an error, because `steps` says the result. An event with `seq` 0 is transient. it is sent once to whoever is subscribed, and is no place to read on from.
+When the writer is busy, `client.control`, `client.attached` and
+`client.detached` can also be transient. Read current control from the
+attachment snapshot after reconnecting.
 The end of a task may come again with a number, once it could be stored. One client controls a
 session; others watch, and may take control only by asking for it explicitly.
 

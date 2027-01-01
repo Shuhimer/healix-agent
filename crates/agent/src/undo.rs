@@ -392,7 +392,7 @@ pub async fn take_back<T>(
 /// Whether going back was interrupted and files may be in the middle of it.
 /// With the reason why that lasts, if the person was told.
 pub fn unfinished(db: &Db, session: &str) -> Result<Option<String>> {
-    db.with(|c| c.query_row("SELECT told FROM undoing WHERE session_id=?1", [session], |r| r.get(0)).optional())
+    db.read(|c| c.query_row("SELECT told FROM undoing WHERE session_id=?1", [session], |r| r.get(0)).optional())
 }
 
 pub fn told(db: &Db, session: &str, why: &str) -> Result<()> {

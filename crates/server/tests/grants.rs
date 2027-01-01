@@ -1254,7 +1254,8 @@ async fn a_call_that_comes_again_waits_no_longer_than_the_first() {
     guard(&c, ask);
     decide(&c, true).await;
     for t in [t, c.typed("go").await] {
-        assert!(c.done(&t).await.contains("NOT APPROVED"));
+        let outcome = c.done(&t).await;
+        assert!(outcome.contains("NOT APPROVED"), "{outcome}");
     }
     assert_eq!(open(&c).await, (1, 1, 0));
     assert!(!c.there("one"));

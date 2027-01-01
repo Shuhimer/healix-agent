@@ -3994,5 +3994,39 @@
     "evidence": [
       "Use isolated mock workspaces and synthetic autocomplete trees."
     ]
+  },
+  {
+    "id": "A-78",
+    "title": "Isolate database stalls and protect failed final writes",
+    "description": "Keep other web sessions available during writer contention. Prevent automatic replay after losing a buffered terminal outcome.",
+    "phase": 1,
+    "priority": "P0",
+    "dependencies": [],
+    "status": "implemented",
+    "acceptance": [
+      "Attach and read a second web session during a blocked submission",
+      "Expose writer pressure without changing liveness checks",
+      "Require verification after loss of a marked task outcome"
+    ],
+    "tests": [
+      "crates/app/tests/web.rs::a_web_tab_can_attach_while_another_waits_to_submit",
+      "crates/app/tests/operations.rs::a_probe_asks_only_whether_the_daemon_lives",
+      "crates/server/src/tasks.rs::work_that_has_ended_is_recorded_and_not_done_again"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu"
+    ],
+    "files": [
+      "crates/server/src/tasks.rs",
+      "crates/server/src/hub.rs",
+      "crates/storage/src/access.rs"
+    ],
+    "limitations": [
+      "A disk that refuses the empty marker cannot preserve it."
+    ],
+    "evidence": [
+      "Red tests: tab attach timed out under BEGIN IMMEDIATE, loss of the in-memory buffer returned completed work to queued and a cancelled retry stayed eligible."
+    ]
   }
 ]

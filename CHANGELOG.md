@@ -16,6 +16,10 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Keep other web sessions accessible during database contention. Report
+  pending task outcomes and block automatic replay after a failed final
+  write when the local recovery marker survives.
+
 - Keep sentences and pasted text at approval prompts as drafts. Open the
   denial reason immediately with R and keep it tied to the current request.
 

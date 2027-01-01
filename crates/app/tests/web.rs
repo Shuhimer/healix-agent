@@ -286,3 +286,86 @@ async fn a_browser_needs_a_cookie_and_observer_access_is_enforced_by_the_daemon(
     let next = e.json(&["web", "login"]);
     assert!(request(addr, addr, url, next["code"].as_str().unwrap()).starts_with("HTTP/1.1 200"));
 }
+
+/// One socket carries every tab. A submission waiting for the SQLite writer
+/// must not prevent a different tab from attaching or reading its snapshot.
+#[tokio::test]
+async fn a_web_tab_can_attach_while_another_waits_to_submit() {
+    use futures::{SinkExt, StreamExt};
+    use healix_storage::rusqlite::Connection;
+    use serde_json::{Value, json};
+    use tokio_tungstenite::{
+        connect_async,
+        tungstenite::{Message, client::IntoClientRequest},
+    };
+
+    let e = Env::with("[web]\nenabled=true\nport=0");
+    e.daemon();
+    let a = e.json(&["session", "create", "first"]);
+    let b = e.json(&["session", "create", "second"]);
+    let l = sign_in(&e);
+    let mut req = format!("ws://{}/ws", l.addr).into_client_request().unwrap();
+    req.headers_mut().insert("origin", format!("http://{}", l.addr).parse().unwrap());
+    req.headers_mut().insert("cookie", l.cookie.parse().unwrap());
+    req.headers_mut().insert("sec-websocket-protocol", format!("healix, healix.key.{}", l.key).parse().unwrap());
+    let (ws, _) = connect_async(req).await.unwrap();
+    let (mut send, mut stream) = ws.split();
+    let call = |id, method: &str, params: Value| {
+        Message::Text(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}).to_string().into())
+    };
+    let mut next = async |id| {
+        let m = tokio::time::timeout(Duration::from_secs(3), stream.next())
+            .await
+            .expect("a blocked web tab")
+            .unwrap()
+            .unwrap();
+        let r: Value = serde_json::from_str(m.to_text().unwrap()).unwrap();
+        assert_eq!(r["id"], id, "{r}");
+        assert!(r["error"].is_null(), "{r}");
+        r["result"].clone()
+    };
+    send.send(call(1, "hello", json!({"protocol":1, "protocol_min":1, "role":"operator"}))).await.unwrap();
+    assert_eq!(next(1).await["role"], "operator");
+    let attach = |id, s: &Value| {
+        call(id, "session.attach", json!({"session":s["id"], "mode":"interactive","without_steps":true}))
+    };
+    send.send(attach(2, &a)).await.unwrap();
+    assert_eq!(next(2).await["mode"], "interactive");
+    let db = Connection::open(e.home().join("data/healix.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    // Even a tab with an expired advance approval must not need a
+    // writer to show the remaining items. Keep expiry enforcement intact.
+    let sid = b["id"].as_str().unwrap();
+    for (id, expires) in [("a_live", "2099-01-01T00:00:00Z"), ("a_old", "2000-01-01T00:00:00Z")] {
+        db.execute(
+            "INSERT INTO approvals (id,session_id,tool,args,risk,fingerprint,requested_at,expires_at)
+             VALUES(?1,?2,'write','{}','R2',?1,'1999-01-01T00:00:00Z',?3)",
+            [id, sid, expires],
+        )
+        .unwrap();
+    }
+    db.execute(
+        "INSERT INTO grant_lists (id,session_id,items,fingerprint,created_at) VALUES('list',?1,?2,'test',?3)",
+        (sid, json!([{"approval":"a_old","n":1},{"approval":"a_live","n":2}]).to_string(), healix_core::now()),
+    )
+    .unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    send.send(call(3, "task.submit", json!({"session":a["id"], "prompt":"echo", "request_id":"web-isolation-test"})))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    send.send(attach(4, &b)).await.unwrap();
+    let snapshot = next(4).await;
+    assert_eq!(snapshot["mode"], "interactive");
+    assert_eq!(snapshot["session"]["id"], b["id"]);
+    assert_eq!(snapshot["approvals"].as_array().unwrap().len(), 1);
+    assert_eq!(snapshot["approvals"][0]["id"], "a_live");
+    assert_eq!(snapshot["session"]["approvals"], 1);
+    assert_eq!(snapshot["approval_list"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(snapshot["approval_list"]["items"][0]["approval"], "a_live");
+    send.send(call(5, "session.list", json!({"live":true}))).await.unwrap();
+    assert_eq!(next(5).await["rows"].as_array().unwrap().len(), 2);
+    db.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(next(3).await["session"], a["id"]);
+    assert_eq!(e.json(&["task", "list"]).as_array().unwrap().len(), 1);
+}

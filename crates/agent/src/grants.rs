@@ -738,16 +738,30 @@ pub fn offer(db: &Db, session: &str, task: Option<&str>, new: Vec<Value>) -> Res
 
 /// The open list of a session, without what was decided elsewhere meanwhile.
 pub fn open_list(db: &Db, session: &str) -> Result<Option<Value>> {
+    current_list(db, session, true)
+}
+
+/// For attachment only. A decision always reopens and validates the list.
+pub fn list_snapshot(db: &Db, session: &str) -> Result<Option<Value>> {
+    current_list(db, session, false)
+}
+
+fn current_list(db: &Db, session: &str, maintain: bool) -> Result<Option<Value>> {
     let Some(mut l) = db.row("SELECT * FROM grant_lists WHERE session_id=?1 AND status='open'", [session])? else {
         return Ok(None);
     };
     let mut items = l["items"].as_array().cloned().unwrap_or_default();
     items.retain(|i| match i["approval"].as_str() {
+        Some(a) if !maintain => db
+            .count("SELECT count(*) FROM approvals WHERE id=?1 AND status='pending' AND expires_at>?2", [a, &now()])
+            .is_ok_and(|n| n == 1),
         Some(a) => db.approval_status(a).is_ok_and(|s| s == "pending"),
         None => true,
     });
     if items.is_empty() {
-        db.exec("UPDATE grant_lists SET status='closed' WHERE id=?1 AND status='open'", [l["id"].as_str()])?;
+        if maintain {
+            db.exec("UPDATE grant_lists SET status='closed' WHERE id=?1 AND status='open'", [l["id"].as_str()])?;
+        }
         return Ok(None);
     }
     l["items"] = json!(items);

@@ -1621,6 +1621,7 @@
 "said.in" = "{time} 후"
 "said.ago" = "{time} 전"
 "said.with_agents" = "{session} + 하위 에이전트"
+"said.writer_status" = "저장소 · 대기 {pending}건 · 미저장 결과 {outcomes}건 · 잠금 오류 {busy}회 · 최대 쓰기 대기 {wait}µs"
 "said.resources" = "CPU {cpu}%  메모리 {memory}%  디스크 {disk}%  자체 메모리 {own} MB"
 "grant.loads_note" = "* 자체 파일을 읽으며 그 내용은 비교하지 않습니다. 철회할 때까지로는 승인할 수 없습니다"
 "grant.list_title" = "승인 필요 · 목록 {id}"
