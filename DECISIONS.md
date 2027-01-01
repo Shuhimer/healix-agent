@@ -112,3 +112,4 @@ Decision, Not chosen, Consequences. Take the next free number in `main` and add 
 | 0103 | [Keep interactive work bounded across pauses and repeated requests](docs/adr/0103-bounded-interaction.md) |
 | 0104 | [Keep session attachment responsive under write contention](docs/adr/0104-presence-under-contention.md) |
 | 0105 | [Stop automatic replay after a failed final write](docs/adr/0105-pending-outcomes.md) |
+| 0107 | [Restore browser tabs after long outages](docs/adr/0107-browser-reconnection.md) |

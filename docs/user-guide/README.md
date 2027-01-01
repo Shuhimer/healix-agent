@@ -954,6 +954,17 @@ loads the next page. A plus after the count means more history is available.
 Live sessions remain searchable independently of the history limit.
 Older daemons may only match the folder name for live sessions.
 
+When the connection drops, leave the page open. It retries with a delay
+of up to 30 seconds. Choose **Reconnect now** to try sooner. A sleeping
+browser may pause timers. Returning to the page or regaining a network
+connection can wake a retry. Unsent text and images stay in this page's
+memory. Confirming sign-out or losing the login discards them.
+
+Choose the host at the bottom of the sidebar for **System status**. Review
+disk space, pending results and their age. Use **View sessions needing
+recovery** to narrow the list. **Show more** checks another page of
+history. Older servers may leave some counters unavailable.
+
 If a tab fails to connect, select the session again or use **Reconnect this
 tab**. A reconnect keeps the draft and your place in the conversation while
 the page stays open. Choose **Show earlier messages** to read an older page.
