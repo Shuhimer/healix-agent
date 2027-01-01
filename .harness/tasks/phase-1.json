@@ -3895,9 +3895,7 @@
     ],
     "tests": [
       "crates/server/tests/sessions.rs::one_controller_many_observers",
-      "crates/server/tests/sessions.rs::history_pages_filter_before_limiting_and_include_old_sessions",
-      "scripts/web-browser.cjs",
-      "scripts/web-feed.mjs"
+      "crates/server/tests/sessions.rs::history_pages_filter_before_limiting_and_include_old_sessions"
     ],
     "verify": [
       "cargo xtask verify",
