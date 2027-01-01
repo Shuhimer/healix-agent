@@ -1954,8 +1954,10 @@ impl Server {
     }
 
     fn clients(&self, session: &str) -> Vec<Value> {
+        // Match hello and require_quiet: a client listing may overlap a new connection.
+        let connections = lock(&self.conns);
         let leases = lock(&self.leases);
-        lock(&self.conns)
+        connections
             .values()
             .filter(|c| session.is_empty() || c.attached.contains_key(session))
             .map(|c| {
@@ -2031,5 +2033,42 @@ mod tests {
         }
         Checked::look(&c, || Ok(vec![]));
         assert_eq!(lock(&c).health(false)["ok"], true);
+    }
+}
+
+#[cfg(test)]
+mod lock_order {
+    use super::*;
+
+    #[tokio::test]
+    async fn listing_clients_cannot_hold_leases_while_waiting_for_hello() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = healix_core::Paths::under(root.path());
+        paths.ensure().unwrap();
+        let db = healix_storage::Db::open(&paths.database()).unwrap();
+        let config = healix_core::Config::parse_toml(
+            "[model]\nprovider='mock'\nname='m'\n[providers.mock]\nkind='mock'\n",
+            &root.path().join("config"),
+        )
+        .unwrap();
+        let rt = healix_agent::Runtime::new(config, paths, db).unwrap();
+        let s = Server::start(rt, crate::Options { mode: Mode::Standalone, safe_mode: false }).await.unwrap();
+        let available = {
+            let hello = lock(&s.conns);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let other = s.clone();
+            let listing = std::thread::spawn(move || {
+                tx.send(()).unwrap();
+                other.clients("")
+            });
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            let available = s.leases.try_lock().is_ok();
+            drop(hello);
+            listing.join().unwrap();
+            available
+        };
+        s.shutdown().await;
+        assert!(available, "hello needs leases while it holds connections");
     }
 }
