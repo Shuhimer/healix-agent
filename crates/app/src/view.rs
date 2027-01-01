@@ -790,6 +790,18 @@ pub(crate) fn writer_status(lang: Lang, storage: &Value) -> String {
         &[
             ("pending", &cell(&storage["pending"])),
             ("outcomes", &cell(&storage["pending_outcomes"])),
+            ("age", &cell(&storage["oldest_pending_ms"])),
+            ("recovery", &cell(&storage["recovery_required"])),
+            (
+                "pressure",
+                &lang.t(match storage["pressure"].as_str() {
+                    Some("critical") => "said.disk_critical",
+                    Some("conserve") => "said.disk_conserve",
+                    Some("warn") => "said.disk_warn",
+                    Some("normal") => "said.disk_normal",
+                    _ => "said.disk_unknown",
+                }),
+            ),
             ("busy", &cell(&storage["busy"])),
             ("wait", &cell(&storage["max_write_wait_us"])),
         ],

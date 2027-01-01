@@ -6,6 +6,16 @@ use anyhow::{Result, ensure};
 use healix_core::sha256_hex;
 use rusqlite::{Connection, OptionalExtension, params};
 
+// Check both when staging and publishing. Even a late hook must not
+// recreate a missing file or commit a message after isolation.
+fn writable(c: &Connection, session: &str) -> Result<()> {
+    let isolated: bool = c
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM kv WHERE key='session.quarantine.'||?1)")?
+        .query_row([session], |r| r.get(0))?;
+    ensure!(!isolated, healix_core::i18n::Said::new("e.session_quarantined"));
+    Ok(())
+}
+
 fn stream(c: &Connection, session: &str) -> Result<Option<(String, String)>> {
     Ok(c.query_row(
         "SELECT generation,created_at FROM transcript_config,sessions WHERE live=1 AND sessions.id=?1",
@@ -51,6 +61,7 @@ impl Db {
             None
         } else {
             self.tx(|c| {
+                writable(c, session)?;
                 let Some(identity) = stream(c, session)? else { return Ok(None) };
                 let stream_id = format!("{}/{session}", identity.0);
                 let end = c
@@ -71,6 +82,7 @@ impl Db {
             None => None,
         };
         self.tx(|c| {
+            writable(c, session)?;
             let mut used = false;
             f(c, &mut |role, at| {
                 ensure!(!used, "message already inserted");

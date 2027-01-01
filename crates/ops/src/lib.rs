@@ -91,7 +91,7 @@ pub struct Ops {
     stop: CancellationToken,
     /// Whether this process runs the engines.
     active: AtomicBool,
-    disk_critical: AtomicBool,
+    disk_pressure: Mutex<Option<Pressure>>,
 }
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -159,7 +159,7 @@ impl Ops {
             told: Default::default(),
             stop,
             active: Default::default(),
-            disk_critical: Default::default(),
+            disk_pressure: Default::default(),
         });
         tools::register(&me);
         me
@@ -257,8 +257,19 @@ impl Ops {
         }
     }
 
-    fn disk_critical(&self) -> bool {
-        self.disk_critical.load(Ordering::Relaxed)
+    pub fn disk_critical(&self) -> bool {
+        *lock(&self.disk_pressure) == Some(Pressure::Critical)
+    }
+
+    /// Reuse the last maintenance sample; status never probes a stalled disk.
+    pub fn pressure(&self) -> &'static str {
+        match *lock(&self.disk_pressure) {
+            None => "unknown",
+            Some(Pressure::Normal) => "normal",
+            Some(Pressure::Warn) => "warn",
+            Some(Pressure::Conserve) => "conserve",
+            Some(Pressure::Critical) => "critical",
+        }
     }
 
     /// Resource history, retention and escalation. Each does its part although
@@ -278,7 +289,7 @@ impl Ops {
             };
             let previous = pressure;
             pressure = previous.sample(self.rt.paths.data_dir.clone()).await;
-            self.disk_critical.store(pressure == Pressure::Critical, Ordering::Relaxed);
+            *lock(&self.disk_pressure) = Some(pressure);
             if let Err(e) = self.escalate() {
                 tracing::error!("alarms that nobody takes: {e:#}");
             }

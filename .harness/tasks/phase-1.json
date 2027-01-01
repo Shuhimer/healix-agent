@@ -4103,5 +4103,42 @@
     "evidence": [
       "Red tests: tab attach timed out under BEGIN IMMEDIATE, loss of the in-memory buffer returned completed work to queued and a cancelled retry stayed eligible."
     ]
+  },
+  {
+    "id": "A-81",
+    "title": "Recover sessions independently",
+    "description": "Keep other sessions available when a referenced transcript cannot be read. Guard the first final write.",
+    "phase": 1,
+    "priority": "P0",
+    "dependencies": [
+      "A-78"
+    ],
+    "status": "implemented",
+    "acceptance": [
+      "Keep intact sessions available after losing one conversation",
+      "Check restored files without resuming any work",
+      "Report disk pressure, recovery holds and age of pending outcomes"
+    ],
+    "tests": [
+      "crates/app/src/daemon.rs::startup_history_survives_a_busy_tick_and_clears_on_the_next",
+      "crates/server/src/tasks.rs::a_missing_conversation_isolated_across_recovery_passes",
+      "crates/server/src/tasks.rs::work_that_has_ended_is_recorded_and_not_done_again",
+      "crates/app/tests/sessions.rs::transcript_checks_are_scriptable_and_do_not_create_missing_files"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu"
+    ],
+    "files": [
+      "crates/server/src/tasks/recovery.rs",
+      "scripts/recovery-soak.cjs",
+      "crates/server/src/tasks.rs"
+    ],
+    "limitations": [
+      "A filesystem that refuses writes may also refuse markers."
+    ],
+    "evidence": [
+      "The old daemon exited on a missing file after a forced stop during approval. The first failed result update had no marker."
+    ]
   }
 ]

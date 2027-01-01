@@ -62,6 +62,9 @@ export interface SessionSummary {
   permission: Profile;
   controller: string | null;
   controlled_by_me?: boolean | null;
+  last_task_state?: string | null;
+  recovery?: string | null;
+  recovery_reason?: string | null;
   updated_at: string;
   effort?: string | null;
   effort_default?: string | null;

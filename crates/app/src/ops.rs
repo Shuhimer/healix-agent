@@ -1360,6 +1360,30 @@ async fn session(link: &Arc<Link>, cmd: SessionCmd, local: bool, out: &Out<'_>) 
             let v = link.act("session.create", merge(p, new_session(&new, local, link)?)).await?;
             out.put(&v, |v| created(out.lang, v));
         }
+        SessionCmd::Check { ref session } | SessionCmd::Recover { ref session } => {
+            if !link.hello().capabilities.iter().any(|s| s == "session.recovery") {
+                bail!(view::tf("update.daemon_old", &[("program", healix_core::brand::BIN_NAME)]));
+            }
+            let p = json!({"session": session});
+            let v = if matches!(cmd, SessionCmd::Check { .. }) {
+                link.get("session.check", p).await?
+            } else {
+                link.act_now("session.recover", p).await?
+            };
+            out.put(&v, |v| {
+                out.lang.t(match v["issue"].as_str() {
+                    Some("transcript_missing") => "ops.transcript_missing",
+                    Some("transcript_access") => "ops.transcript_access",
+                    _ if v["ok"] != true => "ops.transcript_invalid",
+                    _ if v["isolated"] == true => "ops.transcript_held",
+                    _ if v["released"] == true => "ops.transcript_recovered",
+                    _ => "ops.transcript_ok",
+                })
+            });
+            if v["ok"] != true {
+                return Ok(1);
+            }
+        }
         SessionCmd::Show { session } => {
             let v = link.get("session.get", json!({"session": session})).await?;
             out.wide(&v, view::session);

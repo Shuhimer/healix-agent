@@ -173,6 +173,10 @@ async fn gone(app: &App) -> Result<()> {
     bail!(view::t("err.still_shutting_down"))
 }
 
+fn settle_starts(db: &healix_storage::Db) -> Result<bool> {
+    Ok(db.write_if_idle(|tx| tx.execute("DELETE FROM kv WHERE key=?1", [KV_STARTS]))?.is_some())
+}
+
 /// Starts within the last ten minutes that did not end cleanly.
 fn unclean_starts(app: &App, db: &healix_storage::Db) -> Result<u32> {
     let recent = chrono::Utc::now() - chrono::Duration::minutes(10);
@@ -268,8 +272,9 @@ pub async fn run(app: &App, safe_mode: bool, detached: bool, stop: CancellationT
                     break;
                 }
                 if !settled && started.elapsed() > Duration::from_secs(120) {
-                    settled = true;
-                    rt.db.unset(KV_STARTS)?;
+                    // A concurrent writer may span the two-minute boundary.
+                    // Keep crash history until the next successful tick.
+                    settled = settle_starts(&rt.db)?;
                 }
             }
         }
@@ -816,6 +821,21 @@ mod tests {
     use super::{start_again, status};
     use crate::view;
     use serde_json::json;
+
+    #[test]
+    fn startup_history_survives_a_busy_tick_and_clears_on_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let db = healix_storage::Db::open(&path).unwrap();
+        db.set(super::KV_STARTS, "[]").unwrap();
+        let other = healix_storage::rusqlite::Connection::open(path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(!super::settle_starts(&db).unwrap());
+        assert!(db.get(super::KV_STARTS).unwrap().is_some());
+        other.execute_batch("ROLLBACK").unwrap();
+        assert!(super::settle_starts(&db).unwrap());
+        assert!(db.get(super::KV_STARTS).unwrap().is_none());
+    }
 
     #[test]
     fn what_is_not_known_yet_is_said_and_is_no_failure() {

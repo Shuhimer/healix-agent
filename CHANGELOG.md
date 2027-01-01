@@ -24,6 +24,12 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Retry crash-history cleanup when a database writer spans the two-minute
+  startup checkpoint. Keep the daemon available during contention.
+- Isolate unreadable conversations during daemon recovery. Check and release
+  restored sessions explicitly. Protect the first terminal write and report
+  recovery holds, pending outcome age and disk pressure.
+
 - Keep other web sessions accessible during database contention. Report
   pending task outcomes and block automatic replay after a failed final
   write when the local recovery marker survives.
