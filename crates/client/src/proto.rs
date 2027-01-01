@@ -267,6 +267,12 @@ pub struct SessionSummary {
     pub controller: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub controlled_by_me: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_task_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_reason: Option<String>,
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,

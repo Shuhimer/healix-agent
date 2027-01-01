@@ -1,5 +1,6 @@
 //! Prompts as durable tasks: queueing, dispatching, running, recovery.
 mod events;
+mod recovery;
 
 use crate::server::{LEASE, Mode, Reply, Server, lock};
 use anyhow::{Context, Result, bail};
@@ -252,6 +253,9 @@ impl Server {
         if let Some(t) = self.rt.db.row("SELECT * FROM agent_tasks WHERE id=?1", [&id])? {
             return Ok(self.task_json(&self.known(t)));
         }
+        if self.ops.get().is_some_and(|o| o.disk_critical()) {
+            bail!(Said::new("e.disk_critical"));
+        }
         if p.prompt.trim().is_empty() {
             bail!(Said::new("e.the_prompt_is_empty"));
         }
@@ -273,6 +277,7 @@ impl Server {
             );
         }
         self.adopt(&info.id)?;
+        self.require_readable(&info.id)?;
         if info.kind == "subagent" {
             // Refused now if nobody knows what limits it.
             self.session(&info, &Value::Null)?;
@@ -349,10 +354,11 @@ impl Server {
             })
             .map(|_| lock(&self.task_control));
         let eligible = admission.is_some() && self.tasks(&info.id, "active", 1)?.is_empty();
-        self.rt.db.exec(
+        let inserted = self.rt.db.exec(
             "INSERT INTO agent_tasks(id,session_id,parent_id,prompt,title,state,origin,background,priority,depth,depends_on,labels,not_before,deadline,
              timeout_secs,notify,overrides,max_attempts,created_at,updated_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?19)",
+             SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?19
+             WHERE NOT EXISTS (SELECT 1 FROM kv WHERE key='session.quarantine.'||?2)",
             params![
                 id, info.id, p.parent, redact(&p.prompt), redact(&title), state, origin, p.background, priority as u8, p.depth,
                 json!(depends_on).to_string(), json!(p.labels).to_string(), norm(p.not_before), norm(p.deadline),
@@ -360,6 +366,9 @@ impl Server {
                 p.max_attempts.unwrap_or(1).clamp(1, 20), now()
             ],
         )?;
+        if inserted == 0 {
+            bail!(Said::new("e.session_quarantined"));
+        }
         if let Some(l) = lock(&self.leases).get_mut(&info.id) {
             // An unused review must never span a different task.
             l.consent.admitted();
@@ -724,8 +733,18 @@ impl Server {
             r.session.pause.store(false, Ordering::Relaxed);
         } else if matches!(state, "paused" | "interrupted") {
             self.adopt(t["session_id"].as_str().unwrap_or(""))?;
-            self.rt.db.exec("UPDATE agent_tasks SET recovery=NULL, recoveries=0, failures=0, error='', origin='operator' WHERE id=?1", [id])?;
-            self.mark(id, "queued", "")?;
+            let n = self.rt.db.exec(
+                "UPDATE agent_tasks SET state='queued', recovery=NULL, recoveries=0, failures=0, error='',
+                 origin='operator', updated_at=?2, finished_at=NULL WHERE id=?1 AND state=?3 AND attempt=?4
+                 AND NOT EXISTS (SELECT 1 FROM kv WHERE key='session.quarantine.'||agent_tasks.session_id)",
+                params![id, now(), state, t["attempt"].as_i64()],
+            )?;
+            if n == 0 {
+                self.require_readable(t["session_id"].as_str().unwrap_or(""))?;
+                bail!(Said::new("e.limit_changed"));
+            }
+            lock(&self.ends).remove(id);
+            self.announce(id, "queued")?;
             self.wake.notify_one();
         } else {
             bail!(Said::new("e.a_task_that_is_cannot_be_resumed").with("state", state));
@@ -745,6 +764,7 @@ impl Server {
         }
         let sid = t["session_id"].as_str().unwrap_or_default();
         self.adopt(sid)?;
+        self.require_readable(sid)?;
         let session = self.rt.sessions.get(sid)?;
         if session.settings.token_budget.is_some_and(|max| session.input_tokens + session.output_tokens >= max) {
             bail!(Said::new("e.session_budget"));
@@ -755,6 +775,7 @@ impl Server {
             "UPDATE agent_tasks SET state='queued', recovery='continuing', error='', result='',
                finished_at=NULL, updated_at=?2, failures=0, recoveries=0, origin='operator'
              WHERE id=?1 AND state='failed' AND attempt=?3 AND recovery=?4
+               AND NOT EXISTS (SELECT 1 FROM kv WHERE key='session.quarantine.'||?5)
                AND (deadline IS NULL OR deadline>?2)
                AND NOT EXISTS (SELECT 1 FROM tool_executions WHERE session_id=?5 AND status='started' AND mutates=1)
                AND NOT EXISTS (SELECT 1 FROM agent_tasks x WHERE x.session_id=?5 AND x.id!=?1
@@ -812,17 +833,25 @@ impl Server {
 
     // ---- dispatching ----
 
+    pub(crate) fn outcome_stats(&self) -> (usize, i64) {
+        let ends = lock(&self.ends);
+        let oldest = ends.values().map(|e| e.at.as_str()).min().and_then(parse_time);
+        (ends.len(), oldest.map_or(0, |t| (chrono::Utc::now() - t).num_milliseconds().max(0)))
+    }
+
     pub(crate) async fn dispatch(&self) -> Result<()> {
         let Some(_pass) = self.rt.gate.enter().await else { return Ok(()) };
         let _one = self.dispatching.lock().await;
-        if self.stop.is_cancelled() || self.safe_mode {
+        if self.stop.is_cancelled() || self.safe_mode || self.ops.get().is_some_and(|o| o.disk_critical()) {
             return Ok(());
         }
         let rows = self.rt.db.rows(
             &format!(
                 "SELECT t.*, s.state AS session_state, s.workspace, (SELECT max(x.started_at) FROM agent_tasks x WHERE x.session_id=t.session_id) AS served
                  FROM agent_tasks t JOIN sessions s ON s.id=t.session_id
-                 WHERE t.state IN ({WAITING}) AND s.status='active' ORDER BY t.priority, served, t.created_at, t.id LIMIT 1000"
+                 WHERE t.state IN ({WAITING}) AND s.status='active'
+                 AND NOT EXISTS (SELECT 1 FROM kv WHERE key='session.quarantine.'||s.id)
+                 ORDER BY t.priority, served, t.created_at, t.id LIMIT 1000"
             ),
             [],
         )?;
@@ -830,6 +859,10 @@ impl Server {
         for t in rows {
             let s = |k: &str| t[k].as_str().unwrap_or_default();
             let (id, session) = (s("id"), s("session_id"));
+            // Bound backlog growth without evicting an uncertain result.
+            if lock(&self.ends).len() >= limits.max_running_tasks {
+                break;
+            }
             if lock(&self.ends).contains_key(id) {
                 continue; // It was cancelled, which is not stored yet.
             }
@@ -953,6 +986,7 @@ impl Server {
                       WHERE id=?1 AND state IN ({WAITING}) AND attempt=?3
                       AND EXISTS (SELECT 1 FROM locks WHERE resource='session:'||agent_tasks.session_id
                                   AND owner=?4 AND expires_at>?2)
+                      AND NOT EXISTS (SELECT 1 FROM kv WHERE key='session.quarantine.'||agent_tasks.session_id)
                       AND EXISTS (SELECT 1 FROM sessions WHERE id=agent_tasks.session_id
                                   AND status='active' AND state NOT IN ('paused','stopped'))"),
             params![id, now(), t["attempt"].as_i64(), self.owner()],
@@ -1293,6 +1327,11 @@ impl Server {
     fn record(&self, end: &mut End, active: bool) -> Result<()> {
         let (session, id) = (end.session.as_str(), end.task.as_str());
         if !end.recorded {
+            // Cover a process loss during the very first write, before
+            // tell_end has a chance to buffer anything. Never trust file data.
+            if finished(end.state) {
+                self.note_uncertain(end);
+            }
             let [steps, input, output] = end.used;
             let open = if end.cancelled { format!("{LIVE},{WAITING},'recovering','paused'") } else { LIVE.into() };
             // While running, never commit past a lost lease. When replaying a
@@ -1329,8 +1368,8 @@ impl Server {
             )?))?;
             end.recorded = true;
             end.used = [0; 3];
-            let buffered = lock(&self.ends).remove(id);
-            if n != 0 && buffered.is_some() {
+            lock(&self.ends).remove(id);
+            if n != 0 && finished(end.state) {
                 self.clear_uncertain(id, end.attempt);
             }
             if n == 0 {
@@ -1473,8 +1512,19 @@ impl Server {
             if lock(&self.ends).contains_key(id) {
                 continue;
             }
-            if !self.claim(sid)? {
+            let Some(mut reserved) = self.try_reserve(sid) else { continue };
+            if !reserved.claim()? {
                 continue; // Alive here, or in another process.
+            }
+            // This snapshot may have survived a concurrent recovery or launch.
+            if self.rt.db.count(
+                &format!(
+                    "SELECT count(*) FROM agent_tasks WHERE id=?1 AND attempt=?2 AND state IN ({LIVE},'recovering')"
+                ),
+                params![id, t["attempt"].as_i64()],
+            )? == 0
+            {
+                continue;
             }
             let open = self.rt.db.count(
                 "SELECT count(*) FROM tool_executions WHERE session_id=?1 AND status='started' AND mutates=1",
@@ -1495,7 +1545,22 @@ impl Server {
             if open > 0 || uncertain {
                 require_check()?;
             }
-            let repaired = self.rt.sessions.repair_guarded(sid, require_check)?;
+            let repaired = match self.rt.sessions.repair_guarded(sid, require_check) {
+                Ok(n) => n,
+                Err(error) => {
+                    // Never turn a database error into a successful startup.
+                    // Only isolate a confirmed, session-local read failure.
+                    if error.is::<healix_storage::rusqlite::Error>() {
+                        return Err(error);
+                    }
+                    let Some(reason) = self.transcript_issue(sid)? else { return Err(error) };
+                    self.quarantine(sid, reason)?;
+                    if uncertain {
+                        self.clear_uncertain(id, attempt);
+                    }
+                    continue;
+                }
+            };
             // One that was stopped in good order waits as `recovering`.
             let crashed = t["state"] != "recovering";
             let crashes = t["recoveries"].as_i64().unwrap_or(0);
@@ -1520,9 +1585,6 @@ impl Server {
             self.rt.sessions.set_state(sid, if state == "queued" { "recovering" } else { "idle" })?;
             self.changed(sid, "session.recovered")?;
             self.rt.db.audit("system", "task.recovered", id, &json!({"class": class, "answered_calls": repaired}))?;
-            if self.mode == Mode::Daemon && !lock(&self.owned).contains(sid) {
-                self.rt.db.unlock(&format!("session:{sid}"), &self.owner())?;
-            }
         }
         Ok(())
     }
@@ -1765,6 +1827,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_missing_conversation_isolated_across_recovery_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(&dir.path().join("home"));
+        paths.ensure().unwrap();
+        let toml = "[model]\nprovider='mock'\nname='m'\n[providers.mock]\nkind='mock'\n";
+        let config = Config::parse_toml(toml, &dir.path().join("c.toml")).unwrap();
+        let db = Db::open(&paths.database()).unwrap();
+        db.convert_transcripts(healix_storage::TranscriptMode::Files).unwrap();
+        let rt = healix_agent::Runtime::new(config, paths.clone(), db).unwrap();
+        let s = Server::start(rt, Options { mode: Mode::Daemon, safe_mode: false }).await.unwrap();
+        let _one = s.dispatching.lock().await;
+        let mut tasks = vec![];
+        let mut file = None;
+        for n in 0..10 {
+            let cwd = dir.path().to_string_lossy().into_owned();
+            let session = s.create_session(CreateSession { cwd, ..Default::default() }).unwrap().id;
+            s.rt.sessions.append(&session, &Message::notice("previous work")).unwrap();
+            if n == 0 {
+                file = Some(
+                    std::fs::read_dir(paths.database().with_file_name("sessions"))
+                        .unwrap()
+                        .next()
+                        .unwrap()
+                        .unwrap()
+                        .path(),
+                );
+            }
+            let t =
+                s.submit(Submit { session: session.clone(), prompt: "old work".into(), ..Default::default() }).unwrap();
+            let id = t["id"].as_str().unwrap().to_owned();
+            s.rt.db.exec("UPDATE agent_tasks SET state='waiting_for_approval', attempt=1 WHERE id=?1", [&id]).unwrap();
+            tasks.push((session, id));
+        }
+        let file = file.unwrap();
+        let saved = file.with_extension("saved");
+        std::fs::rename(&file, &saved).unwrap();
+        let (session, id) = &tasks[0];
+        let submit = || s.submit(Submit { session: session.clone(), prompt: "new work".into(), ..Default::default() });
+        let queued = submit().unwrap();
+        let queued_id = queued["id"].as_str().unwrap();
+        let snapshot = s.task_row(queued_id).unwrap();
+        for _ in 0..2 {
+            s.recover(None).unwrap();
+            assert_eq!(s.task(id).unwrap()["state"], "interrupted");
+            assert_eq!(s.task(id).unwrap()["recovery"], "requires_verification");
+            assert!(s.resume_task(id).is_err());
+            assert!(submit().is_err());
+            assert_eq!(s.recovery_required().unwrap(), 1);
+            assert_eq!(s.check_transcript(session, None).unwrap()["issue"], "transcript_missing");
+            // Even a late asynchronous hook must not re-create the file.
+            assert!(s.rt.sessions.append_aside(session, &Message::notice("too late")).is_err());
+            assert!(!file.exists());
+            assert_eq!(
+                s.rt.db.count("SELECT count(*) FROM locks WHERE resource=?1", [format!("session:{session}")]).unwrap(),
+                0
+            );
+            for (healthy, task) in &tasks[1..] {
+                assert_eq!(s.task(task).unwrap()["state"], "queued");
+                assert_eq!(s.rt.sessions.active(healthy).unwrap().len(), 1);
+            }
+        }
+        let mut reservation = s.try_reserve(session).unwrap();
+        assert!(reservation.claim().unwrap());
+        s.launch(&snapshot, clocks()).unwrap();
+        assert_eq!(s.task_row(queued_id).unwrap()["attempt"], 0);
+        drop(reservation);
+    }
+
+    #[tokio::test]
     async fn work_that_has_ended_is_recorded_and_not_done_again() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::under(&dir.path().join("home"));
@@ -1801,9 +1932,19 @@ mod tests {
         let state = |id: &str| {
             s.rt.db.row("SELECT state FROM agent_tasks WHERE id=?1", [id]).unwrap().unwrap()["state"].clone()
         };
+        // A crash during the first final write must leave evidence even before
+        // the in-memory fallback runs.
+        let first = submit("first failure");
+        s.rt.db.exec("CREATE TRIGGER fail_end BEFORE UPDATE OF result ON agent_tasks BEGIN SELECT RAISE(FAIL,'disk full'); END", []).unwrap();
+        assert!(s.record(&mut end(&first), false).is_err());
+        s.rt.db.exec("DROP TRIGGER fail_end", []).unwrap();
+        assert!(s.uncertain_path(&first, 1).exists());
+        s.recover(None).unwrap();
+        assert_eq!(state(&first), "interrupted");
         // Trying was given up, and the session let go.
         let one = submit("one");
         s.tell_end(&end(&one), &Value::Null);
+        assert_eq!(s.outcome_stats().0, 1);
         assert!(std::fs::read(s.uncertain_path(&one, 1)).unwrap().is_empty());
         assert_eq!((state(&one), s.task(&one).unwrap()["state"].clone()), (json!("running"), json!("completed")));
         assert!(s.tasks(&ses, "active", 9).unwrap().is_empty());

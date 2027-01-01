@@ -70,6 +70,7 @@ impl Server {
         {
             bail!(Said::new("auto.unavailable"));
         }
+        self.require_readable(&i.id)?;
         self.require_quiet(&i.id)
     }
 

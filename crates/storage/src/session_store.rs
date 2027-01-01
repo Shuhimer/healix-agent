@@ -110,6 +110,34 @@ impl Db {
         self.store.as_ref()
     }
 
+    /// Check the entire transcript, including rewound and compacted messages.
+    /// Keep at most one row in memory. A busy reader or database error is not
+    /// evidence of a damaged session and must propagate to the caller.
+    pub fn transcript_issue(&self, session: &str, valid: impl Fn(&str) -> bool) -> Result<Option<&'static str>> {
+        let c = self.reader()?;
+        let mut query = c.prepare("SELECT body,short FROM messages WHERE session_id=?1 ORDER BY seq")?;
+        let mut rows = query.query([session])?;
+        let mut read = self.store.reader(&c, session);
+        while let Some(row) = rows.next()? {
+            let body = match read(row.get(0)?) {
+                Ok(body) => body,
+                Err(e) if e.is::<rusqlite::Error>() => return Err(e),
+                Err(e) => {
+                    use std::io::ErrorKind;
+                    return Ok(Some(match e.downcast_ref::<std::io::Error>().map(|e| e.kind()) {
+                        Some(ErrorKind::NotFound) => "transcript_missing",
+                        Some(ErrorKind::PermissionDenied) => "transcript_access",
+                        _ => "transcript_invalid",
+                    }));
+                }
+            };
+            if !valid(&body) || row.get::<_, Option<String>>(1)?.is_some_and(|short| !valid(&short)) {
+                return Ok(Some("transcript_invalid"));
+            }
+        }
+        Ok(None)
+    }
+
     /// Active context uses the shorter version when present. History includes
     /// compacted messages in full. Neither includes messages taken back.
     pub fn messages(&self, session: &str, active: bool) -> Result<Vec<(i64, String)>> {

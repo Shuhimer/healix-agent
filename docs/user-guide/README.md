@@ -1250,3 +1250,12 @@ it can route repeated requests with a temporary random alias. Explicit
 session headers and cache keys take precedence. This shares a link between
 requests with the provider. It does not guarantee lower cost or latency.
 See [local comparisons](../development/interactive-workload.md).
+
+### A conversation needs recovery
+
+If the daemon cannot read a conversation during recovery, it holds that
+session and interrupts its work. Other sessions stay available. Run
+`healix session check NAME`. Preserve the original, restore the matching
+transcript as described in [Operations](../operations/README.md), then use
+`healix session recover NAME` to recheck and release it. Check external
+effects before using `healix task resume ID`. A release never resends a prompt.

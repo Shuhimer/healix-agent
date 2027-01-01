@@ -375,6 +375,7 @@ impl Sessions {
         self.db.tx(|db| {
             db.execute("DELETE FROM session_events WHERE session_id=?1", [id])?;
             db.execute("DELETE FROM kv WHERE key=?1", [format!("session.effort.{id}")])?;
+            db.execute("DELETE FROM kv WHERE key=?1", [format!("session.quarantine.{id}")])?;
             db.execute("DELETE FROM sessions WHERE id=?1", [id])?;
             Ok(())
         })?;
