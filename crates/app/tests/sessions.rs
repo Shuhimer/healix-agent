@@ -583,3 +583,24 @@ fn closed_stdout_preserves_daemon_status() {
         }
     }
 }
+
+#[test]
+fn transcript_checks_are_scriptable_and_do_not_create_missing_files() {
+    let e = Env::new();
+    e.daemon();
+    e.ok(&["session", "create", "review"]);
+    e.ok(&["run", "--session", "review", "hello"]);
+    assert_eq!(e.json(&["session", "check", "review"])["ok"], true);
+    let file = std::fs::read_dir(e.home().join("data/sessions")).unwrap().next().unwrap().unwrap().path();
+    let saved = file.with_extension("saved");
+    std::fs::rename(&file, &saved).unwrap();
+    for action in ["check", "recover"] {
+        let o = e.run(&["--json", "session", action, "review"]);
+        assert_eq!(o.status.code(), Some(1));
+        let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(v["issue"], "transcript_missing");
+        assert!(!file.exists());
+    }
+    std::fs::rename(&saved, &file).unwrap();
+    assert_eq!(e.json(&["session", "recover", "review"])["ok"], true);
+}

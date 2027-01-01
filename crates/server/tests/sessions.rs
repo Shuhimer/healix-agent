@@ -936,3 +936,48 @@ async fn admitting_work_invalidates_an_unused_approval_preview() {
     assert!(get(&owner, "session.get", json!({"session":sid})).await["auto_approve"].is_null());
     s.shutdown().await;
 }
+
+#[tokio::test]
+async fn only_an_operator_can_release_an_isolated_session_after_a_complete_read() {
+    let h = Host::new(json!([{"text": "hello"}]), |_| {});
+    let s = h.start(Mode::Daemon).await;
+    let operator = link(&s, "operator", Role::Operator).await;
+    let sid = id(&act(&operator, "session.create", json!({"cwd": h.a()})).await);
+    let request = json!({"session": sid});
+    let task = id(&act(&operator, "task.submit", json!({"session":sid,"prompt":"hi"})).await);
+    until(&operator, &task, &["completed"]).await;
+    operator.close();
+    s.shutdown().await;
+    // Simulate the database left behind after losing a daemon at a prompt.
+    let db = &s.rt.db;
+    db.exec("UPDATE agent_tasks SET state='waiting_for_approval', finished_at=NULL WHERE id=?1", [&task]).unwrap();
+    let file =
+        std::fs::read_dir(h.paths().database().with_file_name("sessions")).unwrap().next().unwrap().unwrap().path();
+    let original = std::fs::read(&file).unwrap();
+    let truncated = &original[..original.len() - 4];
+    std::fs::write(&file, truncated).unwrap();
+    drop(s);
+    let s = h.start(Mode::Daemon).await;
+    let operator = link(&s, "operator", Role::Operator).await;
+    let observer = link(&s, "watcher", Role::Observer).await;
+    let bad = get(&observer, "session.check", request.clone()).await;
+    assert_eq!(bad["ok"], false);
+    assert_eq!(bad["issue"], "transcript_invalid");
+    assert_eq!(bad["isolated"], true);
+    assert_eq!(act(&operator, "session.recover", request.clone()).await["ok"], false);
+    assert!(operator.act("session.restart", request.clone()).await.is_err());
+    assert!(operator.act("task.resume", json!({"task":task,"id":task})).await.is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), truncated);
+    std::fs::write(&file, &original).unwrap();
+    assert_eq!(code_of(observer.act("session.recover", request.clone()).await), code::DENIED);
+    let hold = get(&operator, "session.check", request.clone()).await;
+    assert_eq!(hold["ok"], true);
+    assert_eq!(hold["isolated"], true);
+    assert!(operator.act("task.submit", json!({"session":sid,"prompt":"still blocked"})).await.is_err());
+    assert_eq!(act(&operator, "session.recover", request.clone()).await["released"], true);
+    assert_eq!(get(&operator, "session.check", request).await["isolated"], false);
+    assert_eq!(s.task(&task).unwrap()["state"], "interrupted");
+    assert_eq!(std::fs::read(&file).unwrap(), original);
+    let next = id(&act(&operator, "task.submit", json!({"session":sid,"prompt":"now open"})).await);
+    until(&operator, &next, &["completed"]).await;
+}

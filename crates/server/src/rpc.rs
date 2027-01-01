@@ -29,6 +29,7 @@ pub const CAPABILITIES: &[&str] = &[
     "session.auto_shortcut",
     "session.require_model",
     "session.effort",
+    "session.recovery",
     "session.auto_history",
     "session.guarded_update",
     "tasks",
@@ -117,7 +118,7 @@ fn access(method: &str) -> Option<Access> {
         | "session.changes" | "session.points" | "command.list" | "command.expand" | "mcp.list" | "hooks.list"
         | "model.list" | "file.find" | "grant.list" | "grant.check" | "grant.report" | "instruction.list"
         | "agent.definitions" | "task.result" => Read,
-        "session.auto_history" | "command.active" | "session.file_changes" => Read,
+        "session.check" | "session.auto_history" | "command.active" | "session.file_changes" => Read,
         "daemon.stop"
         | "daemon.retire"
         | "session.create"
@@ -127,6 +128,7 @@ fn access(method: &str) -> Option<Access> {
         | "session.resume"
         | "session.stop"
         | "session.restart"
+        | "session.recover"
         | "session.fork"
         | "session.handoff"
         | "session.archive"
@@ -727,7 +729,11 @@ impl Server {
         v["paused"] = json!(self.rt.policy.paused());
         v["schema"] = json!(self.rt.db.schema_version()?);
         v["storage"] = self.rt.db.storage_stats();
-        v["storage"]["pending_outcomes"] = json!(lock(&self.ends).len());
+        let (pending, oldest) = self.outcome_stats();
+        v["storage"]["pending_outcomes"] = json!(pending);
+        v["storage"]["oldest_pending_ms"] = json!(oldest);
+        v["storage"]["pressure"] = json!(self.ops.get().map_or("unknown", |o| o.pressure()));
+        v["storage"]["recovery_required"] = json!(self.recovery_required()?);
         v["model"] = json!(self.rt.router.resolve("default").ok().map(|m| m.to_string()));
         v["clients"] = json!(lock(&self.conns).len());
         v["running_tasks"] = json!(lock(&self.running).len());
@@ -809,6 +815,14 @@ impl Server {
             "session.list" if p["page"] == true => self.history_page(p, limit(100, 100).max(1))?,
             "session.list" => json!(self.summaries(&self.sessions(p["all"] == true)?)?),
             "session.profiles" => json!(self.rt.config.session_presets()),
+            "session.check" => self.check_transcript(&session()?.id, None)?,
+            "session.recover" => {
+                let i = session()?;
+                self.check_control(conn, &i.id)?;
+                let _held = self.hold(&i.id).await?;
+                self.check_control(conn, &i.id)?;
+                self.check_transcript(&i.id, Some(&conn.user))?
+            }
             "session.get" => {
                 let i = session()?;
                 let mut v = self.summary(&i)?;
@@ -951,6 +965,7 @@ impl Server {
                 let i = session()?;
                 self.revoke_auto(&i.id);
                 self.adopt(&i.id)?;
+                self.require_readable(&i.id)?;
                 if i.status == "archived" {
                     bail!(Said::new("e.the_session_is_archived_restore_it_first"));
                 }
@@ -1020,6 +1035,7 @@ impl Server {
                 if p.get("expected_task").is_some() {
                     self.busy_target(conn, &i.id, p)?;
                 }
+                self.require_readable(&i.id)?;
                 let new = self.rt.sessions.branch(
                     &i.id,
                     p["name"].as_str(),
@@ -1033,6 +1049,7 @@ impl Server {
             }
             "session.handoff" => {
                 let from = session()?;
+                self.require_readable(&from.id)?;
                 let doc = self.handoff_text(&from, s("note"))?;
                 if p["preview"] == true {
                     return Ok(json!({"handoff": doc}));
@@ -1056,6 +1073,7 @@ impl Server {
                     bail!(Said::new("e.a_session_cannot_hand_off_to_itself"));
                 }
                 self.adopt(&to.id)?;
+                self.require_readable(&to.id)?;
                 let prompt = s("prompt");
                 let task = if prompt.is_empty() {
                     self.rt.sessions.append(&to.id, &healix_providers::Message::user(&doc))?;
@@ -1077,6 +1095,7 @@ impl Server {
             "session.compact" => {
                 let i = session()?;
                 self.adopt(&i.id)?;
+                self.require_readable(&i.id)?;
                 self.check_control(conn, &i.id)?;
                 self.require_quiet(&i.id)?;
                 let open = self.session(&i, &Value::Null)?;
@@ -1094,6 +1113,7 @@ impl Server {
             "session.summarize" => {
                 let i = session()?;
                 self.adopt(&i.id)?;
+                self.require_readable(&i.id)?;
                 self.check_control(conn, &i.id)?;
                 self.require_quiet(&i.id)?;
                 let text =
@@ -1518,6 +1538,7 @@ impl Server {
             "session.undo" | "session.undo_file" | "session.redo" | "session.rewind" => {
                 let i = session()?;
                 self.adopt(&i.id)?;
+                self.require_readable(&i.id)?;
                 self.check_control(conn, &i.id)?;
                 // A task that waits for the files must not hide why it waits.
                 if healix_agent::undo::unfinished(&self.rt.db, &i.id)?.is_none() {
@@ -1580,6 +1601,7 @@ impl Server {
             "session.shell" => {
                 let i = session()?;
                 self.adopt(&i.id)?;
+                self.require_readable(&i.id)?;
                 self.check_control(conn, &i.id)?;
                 let command = s("command").trim();
                 if command.is_empty() {
