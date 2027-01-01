@@ -110,7 +110,6 @@ async function exercise() {
     await rpc("task.submit",{session:entry.id,prompt:"healthy"});
   }
   await until(()=>db.prepare("SELECT count(*) n FROM agent_tasks WHERE state='completed'").get().n===11,"healthy tasks");
-  const {url,code}=run("web","login");
   browser=await chromium.launch(process.env.CHROMIUM?{executablePath:process.env.CHROMIUM}:{});
   const page=await browser.newPage({viewport:{width:1360,height:900}});
   await page.addInitScript(()=>{
@@ -126,16 +125,33 @@ async function exercise() {
       }
     };
   });
-  await page.goto(url);
-  await page.waitForFunction(()=>document.querySelector("#login h1").textContent);
-  await page.locator("#code").fill(code);
-  await page.locator("#code").press("Enter");
   const ready=()=>page.waitForFunction(()=>!document.querySelector("#prompt").disabled);
-  for(let i=1;i<=8;i++){
-    await page.locator(".session").filter({hasText:"soak-0"+i}).first().click();
-    await ready();
+  let renew;
+  async function login() {
+    const {url,code}=run("web","login");
+    renew=Date.now()+45*60*1000;
+    await page.goto(url);
+    await page.waitForFunction(()=>document.querySelector("#login h1").textContent);
+    await page.locator("#code").fill(code);
+    await page.locator("#code").press("Enter");
+    for(let i=1;i<=8;i++){
+      await page.locator(".session").filter({hasText:"soak-0"+i}).first().click();
+      await ready();
+    }
+    await page.locator("#prompt").fill("unsent draft");
   }
-  await page.locator("#prompt").fill("unsent draft");
+  // The gateway has a one-hour login limit. Exercise explicit sign-out and
+  // a fresh code from the test operator without extending the server TTL.
+  async function rotate() {
+    assert.equal(await page.evaluate(()=>window.actions),0);
+    assert.equal(await page.locator("#prompt").inputValue(),"unsent draft");
+    await page.locator("#logout").click();
+    await page.locator("#discardLogout").click();
+    await page.locator("#login").waitFor();
+    await login();
+    console.log("Signed in again with a new code");
+  }
+  await login();
   const begin=Date.now();
   for(const duration of seconds?[30,120]:[2]){
     db.exec("BEGIN IMMEDIATE");
@@ -156,6 +172,7 @@ async function exercise() {
   const insert=db.prepare("INSERT INTO session_events(at,session_id,kind,payload) VALUES(?,?,'message.assistant',?)");
   const rounds=seconds?50:2;
   for(let round=1;round<=rounds;round++){
+    if (!seconds && round===2) await rotate();
     const before=await page.evaluate(()=>{window.ws.close();return window.subs;});
     await page.waitForFunction(n=>window.subs>=n+8,before);
     await ready();
@@ -175,6 +192,7 @@ async function exercise() {
       await sleep(Math.min(15000,untilNext-Date.now()));
       assert.equal((await rpc("daemon.info")).storage.pending_outcomes,0);
       await ready();
+      if(Date.now()>=renew) await rotate();
     }
   }
   console.log("Soak passed", (Date.now()-begin)/1000);
