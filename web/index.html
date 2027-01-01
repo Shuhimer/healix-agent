@@ -13,6 +13,11 @@
   <link rel="stylesheet" href="/completion.css" />
   <script type="module" src="/app.js"></script>
   <body>
+    <div id="connection" hidden>
+      <span id="connectionNote" role="status"></span>
+      <button id="reconnect" data-t="reconnect"></button>
+      <button id="storageDetails" data-t="health" aria-haspopup="dialog" hidden></button>
+    </div>
     <div id="auth">
       <form id="login">
         <img src="/mark.svg" alt="" width="48" height="48" />
@@ -50,13 +55,16 @@
           <option value="live" data-t="live"></option>
           <option value="waiting" data-t="waiting"></option>
           <option value="busy" data-t="busy"></option>
+          <option value="recovery" data-t="recoveryRequired"></option>
           <option value="connectedOnly" data-t="connectedOnly"></option>
         </select>
         <div id="coverage" role="status"></div>
         <div class="eyebrow"><span data-t="sessions"></span><span id="count"></span></div>
         <nav id="sessions" data-label="sessions"></nav>
         <footer>
-          <div><b id="host"></b><small id="status" role="status"></small></div>
+          <button id="health" aria-haspopup="dialog" data-label="health">
+            <b id="host"></b><small id="status" role="status"></small>
+          </button>
           <button id="logout" class="icon" data-icon="exit" data-label="logout"></button>
         </footer>
       </aside>
@@ -152,6 +160,26 @@
         </main>
       </div>
     </div>
+    <dialog id="healthPanel" aria-labelledby="healthTitle">
+      <h2 id="healthTitle" data-t="health"></h2>
+      <dl id="healthStats"></dl>
+      <div id="recoveryNotice" hidden>
+        <p data-t="recoveryHelp"></p>
+        <button id="recoveries" data-t="recoverySessions"></button>
+      </div>
+      <div class="actions">
+        <button id="refreshHealth" data-t="checkHealth"></button>
+        <button data-dismiss data-t="close" autofocus></button>
+      </div>
+    </dialog>
+    <dialog id="confirmLogout" aria-labelledby="logoutTitle" aria-describedby="logoutWarning">
+      <h2 id="logoutTitle" data-t="logout"></h2>
+      <p id="logoutWarning" data-t="discardLogout"></p>
+      <div class="actions">
+        <button class="primary" data-dismiss data-t="keepWorking" autofocus></button>
+        <button id="discardLogout" data-t="logout"></button>
+      </div>
+    </dialog>
     <dialog id="inbox" aria-labelledby="inboxTitle">
       <div class="row">
         <h2 id="inboxTitle" data-t="inbox"></h2>

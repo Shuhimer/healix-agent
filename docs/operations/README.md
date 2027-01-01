@@ -4,6 +4,16 @@
 [Releasing](../../RELEASE.md) ·
 [Troubleshooting](../troubleshooting/README.md)
 
+## Browser connectivity
+
+Open **System status** from the host name to inspect storage warnings.
+The last sync time refers to the browser's session directory. Pending results
+are still waiting for a durable write. Check disk space and permissions
+before restarting a daemon. If the connection drops, leave the page open.
+Use **Reconnect now** when the network returns. A refused login requires
+a new code. A server identity change requires a fresh page. Read
+[ADR 107](../adr/0107-browser-reconnection.md) for the retry policy.
+
 ## From a check to a report
 
 1. A **monitor** looks at an interval. After `--failures` failures in a row it

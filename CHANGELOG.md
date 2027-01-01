@@ -7,6 +7,10 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Keep reconnecting after extended browser outages. Prioritize visible
+  sessions, confirm sign-out with pending input and show disk pressure,
+  buffered outcomes and sessions needing recovery.
+
 - Retry a failed browser tab without submitting a prompt. Keep the reading
   position on reconnect, page through older messages and search session
   history on the daemon. Show delayed submissions and storage contention.

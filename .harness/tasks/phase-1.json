@@ -3917,6 +3917,46 @@
     ]
   },
   {
+    "id": "A-82",
+    "title": "Resume browser sessions after a long transport failure",
+    "description": "Retry while the login is valid and make storage and recovery status visible in the browser.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": ["A-79"],
+    "status": "implemented",
+    "acceptance": [
+      "Reconnect after prolonged network loss with the same unsent draft and no replay of actions",
+      "Keep retry timers bounded and prioritize visible tabs across fifty reconnects",
+      "Stop on revoked credentials or a changed server and confirm sign-out with pending input",
+      "Show known storage counters and recovery status with an unavailable fallback for older servers"
+    ],
+    "tests": [
+      "crates/app/tests/web.rs::a_browser_needs_a_cookie_and_observer_access_is_enforced_by_the_daemon",
+      "crates/app/src/web/auth.rs::expiry_replay_and_revocation_close_existing_connections"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu",
+      "node --test scripts/web-feed.mjs scripts/web-completion.mjs",
+      "node scripts/web-browser.cjs target/debug/healix"
+    ],
+    "files": [
+      "web/app.js",
+      "web/wire.js",
+      "web/index.html",
+      "web/app.css",
+      "scripts/web-browser.cjs"
+    ],
+    "limitations": [
+      "Suspended browsers can defer retries. Drafts live only in the current page.",
+      "The browser test simulates storage replies and identity changes. Run HEALIX_BROWSER_OUTAGE_SECONDS=300 for a five-minute outage."
+    ],
+    "evidence": [
+      "Before the fix Chromium showed the login form after 22 seconds offline with valid credentials.",
+      "Linux Chromium with local assets and a mock model recovered a draft after 300 seconds offline, rejected a simulated server identity change and restored eight tabs fifty times without duplicate submissions or subscriptions."
+    ]
+  },
+  {
     "id": "A-79",
     "title": "Recover a browser tab and page through retained history",
     "description": "Isolate a failed attachment and retain reading context across a reconnect without replaying actions.",

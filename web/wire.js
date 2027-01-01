@@ -15,10 +15,15 @@ export class Wire {
       // first one only.
       ["healix", "healix.key." + key],
     );
+    const timeout = setTimeout(() => this.socket.close(), 10000);
     this.pending = new Map();
     this.ready = new Promise((resolve, reject) => {
-      this.socket.onopen = () => resolve(true);
+      this.socket.onopen = () => {
+        clearTimeout(timeout);
+        resolve(true);
+      };
       this.socket.onclose = () => {
+        clearTimeout(timeout);
         reject(new Error());
         for (const p of this.pending.values()) p.reject(new Error());
         this.pending.clear();
