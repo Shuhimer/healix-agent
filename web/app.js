@@ -175,16 +175,24 @@ function group(s) {
 }
 const favorites = new Set();
 const visited = new Set();
-const historyScopes = new Set(["all", "projects", "completed", "failed"]);
+const historyScopes = new Set(["all", "recovery", "projects", "completed", "failed"]);
 const outcomes = { completed: "activityDone", failed: "activityFailed" };
 function latestState(s) {
   return tabs.get(s.id)?.outcome() || s.last_task_state;
+}
+function problem(row) {
+  const reason = row?.recovery_reason;
+  if (!reason) return "";
+  return ["transcript_missing", "transcript_invalid", "transcript_access"].includes(reason)
+    ? t(reason) : t("recoveryRequired");
 }
 function list() {
   const term = $("search").value.toLocaleLowerCase();
   const scope = $("scope").value;
   const entries = sessions.filter((s) => {
-    if (scope === "favorites") {
+    if (scope === "recovery") {
+      if (!s.recovery_reason) return false;
+    } else if (scope === "favorites") {
       if (!favorites.has(s.id)) return false;
     } else if (scope === "recent") {
       if (!visited.has(s.id)) return false;
@@ -232,8 +240,8 @@ function list() {
     if (s.agents) detail.push(t("agents") + " " + s.agents);
     item.title = detail.join(" · ");
     const outcome = outcomes[latestState(s)];
-    const label = outcome && (!state || state === "connectedOnly") ? t(outcome)
-      : state ? t(state) : s.updated_at?.slice(0, 10) || t("history");
+    const label = problem(s) || (outcome && (!state || state === "connectedOnly") ? t(outcome)
+      : state ? t(state) : s.updated_at?.slice(0, 10) || t("history"));
     if (tabs.get(s.id)?.describe().unread) detail.push(t("tabUnread"));
     item.append(
       node("span", "dot " + (state === "waiting" ? "wait" : state)),
@@ -335,6 +343,8 @@ async function reload(full = true, cursor) {
     );
     sessions = [...rows, ...recent.filter((s) => !live.has(s.id))];
     stale = false;
+    lastSync = new Date();
+    health();
     for (const view of tabs.values()) view.refresh(sessions.find((s) => s.id === view.id), revisions.get(view));
     list();
     status();
@@ -349,7 +359,10 @@ async function reload(full = true, cursor) {
   }
 }
 function pollList() {
-  if (!document.hidden && online && !pendingList) guarded(() => reload(false))();
+  if (!document.hidden && online && !pendingList) {
+    guarded(() => reload(false))();
+    if (Date.now() - sampledAt >= 15000) inspect(link);
+  }
 }
 $("new").onclick = () => {
   if (!online || hello.role !== "operator" || !space()) return;
@@ -619,6 +632,7 @@ function clearTabs() {
   clearTimeout(searchTimer);
   live.clear();
   mode = "";
+  stats = lastSync = undefined;
   $("scope").value = "all";
   pageSize = 100;
   desk.reset();
@@ -629,7 +643,7 @@ function clearTabs() {
 }
 document.addEventListener("visibilitychange", () => {
   for (const v of tabs.values()) v.rearm();
-  if (poll) pollList();
+  if (!document.hidden) wake();
 });
 window.addEventListener("beforeunload", (e) => {
   if ([...tabs.values()].some((v) => v.dirty())) {
@@ -1755,7 +1769,7 @@ function pane(sid, summary, watch = false) {
     } catch (err) {
       if (key !== epoch || socket !== link || !online) return;
       failed = true;
-      notice(err.message || t("unavailableTab"));
+      notice(problem(current) || err.message || t("unavailableTab"));
     } finally {
       if (key === epoch) {
         joining = false;
@@ -2020,6 +2034,7 @@ function pane(sid, summary, watch = false) {
   $("language").onclick = () => {
     lang = lang === "ko" ? "en" : "ko";
     translate();
+    health();
     list();
     for (const view of tabs.values()) view.translate();
   };
@@ -2066,7 +2081,7 @@ function pane(sid, summary, watch = false) {
         : active || current?.agents || current?.processes ? "busy" : taskFailed ? "failed" : "";
       return { ...current, id: sid, status, count: count || 1 };
     },
-    dirty: () => !!(draft.value || image.data() || image.pending() || delivery.pending || typed.size),
+    dirty: () => !!(draft.value || image.data() || image.pending() || delivery.pending || delivery.uncertain || typed.size),
     describe: () => ({
       id: sid,
       element,
@@ -2154,7 +2169,88 @@ function post(path) {
   const headers = { "X-Healix-Key": key };
   return fetch(path, { method: "POST", headers, redirect: "error", signal: AbortSignal.timeout(10000) });
 }
+// Never include paths or diagnostic text from a server in the health strip.
+// The credentials, tabs and last snapshot stay local to this browser tab.
+let stats, lastSync, sampledAt, retryAt, timer, restoring;
+let sample = 0;
+function metrics() {
+  const number = v => Number.isSafeInteger(v) && v >= 0 ? v : undefined;
+  const pressure = stats?.pressure;
+  return {
+    disk: ["normal", "warn", "conserve", "critical"].includes(pressure) ? t("pressure_" + pressure) : undefined,
+    low: ["warn", "conserve", "critical"].includes(pressure),
+    pending: number(stats?.pending_outcomes),
+    age: number(stats?.oldest_pending_ms),
+    needed: number(stats?.recovery_required),
+  };
+}
+function health() {
+  const m = metrics();
+  const second = ms => Math.ceil(ms / 1000) + t("sec");
+  const time = lastSync?.toLocaleTimeString(lang);
+  const notice = [];
+  if (!online) {
+    if (retryAt) notice.push(t("retryIn") + " " + second(Math.max(0, retryAt - Date.now())));
+    else notice.push(t("connecting"));
+    if (time) notice.push(t("lastSync") + " " + time);
+  } else if (restoring) {
+    notice.push(t("restoring") + " " + restoring);
+  } else {
+    if (m.low) notice.push(t("pressure") + " · " + m.disk);
+    if (m.pending) notice.push(t("pendingResults") + " " + m.pending);
+    if (m.needed) notice.push(t("recoveryRequired") + " " + m.needed);
+  }
+  $("connection").hidden = !notice.length;
+  const line = notice.join(" · ");
+  if ($("connectionNote").textContent !== line) $("connectionNote").textContent = line;
+  $("reconnect").hidden = online;
+  $("storageDetails").hidden = !online || !!restoring;
+  if (!$("healthPanel").open) return;
+  const items = [
+    [mode ? t(mode) : t("health"), t(online ? "online" : "disconnected")],
+    [t("lastSync"), time],
+    [t("pressure"), m.disk],
+    [t("pendingResults"), m.pending],
+    [t("oldestPending"), m.age === undefined ? undefined : second(m.age)],
+    [t("recoveryRequired"), m.needed],
+  ];
+  $("healthStats").replaceChildren(...items.flatMap(([name, value]) =>
+    [node("dt", "", name), node("dd", "", value ?? t("notReported"))]));
+  $("refreshHealth").disabled = !online;
+  $("recoveryNotice").hidden = !online || !m.needed;
+}
+async function inspect(socket) {
+  const id = ++sample;
+  sampledAt = Date.now();
+  const info = await socket.call("daemon.info").catch(() => null);
+  if (id !== sample || socket !== link || !online) return;
+  if (info?.mode === "daemon" || info?.mode === "standalone") mode = info.mode;
+  stats = info?.storage;
+  health();
+}
+$("health").onclick = $("storageDetails").onclick = () => {
+  $("healthPanel").showModal();
+  health();
+  if (online) inspect(link);
+};
+$("refreshHealth").onclick = () => {
+  if (online) inspect(link);
+};
+$("recoveries").onclick = () => {
+  $("healthPanel").close();
+  $("search").value = "";
+  $("scope").value = "recovery";
+  $("scope").onchange();
+  picker();
+};
+function stopRetry() {
+  clearTimeout(reconnect);
+  clearInterval(timer);
+  retryAt = restoring = null;
+}
 function signIn(message = "") {
+  stopRetry();
+  $("connection").hidden = true;
   if (message === "ended") clearTabs();
   document.title = "HEALIX";
   $("workspace").hidden = true;
@@ -2170,15 +2266,35 @@ function lock() {
   clearInterval(poll);
   poll = null;
   $("inbox").close();
+  $("healthPanel").close();
+  $("confirmLogout").close();
   $("dialog").close();
   $("files").close();
   menu(false);
   status();
   list();
 }
+function retryNow() {
+  if (key && link && !online && link.socket.readyState === WebSocket.CLOSED) connect();
+}
+function wake() {
+  if (!online) retryNow();
+  else if (poll) pollList();
+}
+$("reconnect").onclick = retryNow;
+window.addEventListener("online", wake);
+window.addEventListener("pageshow", wake);
+window.addEventListener("offline", () => {
+  if (online) {
+    lock();
+    link.socket.close();
+  }
+});
 function connect() {
-  clearTimeout(reconnect);
+  stopRetry();
   if (!key) return signIn();
+  health();
+  $("reconnect").disabled = true;
   const old = link,
     used = key;
   const socket = new Wire(
@@ -2189,6 +2305,9 @@ function connect() {
     async () => {
       if (socket !== link) return;
       lock();
+      restoring = null;
+      $("reconnect").disabled = false;
+      health();
 
       // A socket does not say why it was refused.
       const refused = await post("/session").then(
@@ -2201,8 +2320,15 @@ function connect() {
         keep("");
         return signIn("ended");
       }
-      if (++failures > 5) return signIn("offline");
-      reconnect = setTimeout(connect, Math.min(5000, 500 * 2 ** failures));
+      // The browser can stay asleep for hours. Back off indefinitely, but
+      // never mistake transport errors for an expired login.
+      const delay = [1000, 2000, 4000, 8000, 15000][failures] ?? 30000;
+      failures = Math.min(failures + 1, 5);
+      const wait = Math.round(delay * (0.9 + Math.random() * 0.1));
+      retryAt = Date.now() + wait;
+      health();
+      timer = setInterval(health, 1000);
+      reconnect = setTimeout(connect, wait);
     },
   );
   link = socket;
@@ -2212,29 +2338,31 @@ function connect() {
     .then(async (info) => {
       if (link !== socket) return;
       if (info.protocol !== 1 || (hello && hello.server_id !== info.server_id)) {
-        $("error").textContent = t(info.protocol !== 1 ? "incompatible" : "identity");
+        keep("");
         link = null;
         socket.socket.close();
         lock();
         clearTabs();
-        $("workspace").hidden = true;
-        $("auth").hidden = false;
+        signIn(info.protocol !== 1 ? "incompatible" : "identity");
         return;
       }
       hello = info;
       online = true;
-      failures = 0;
       $("host").textContent = info.hostname;
       $("workspace").hidden = false;
       $("auth").hidden = true;
       status();
-      const infoMode = await socket.call("daemon.info").catch(() => null);
+      await inspect(socket);
       if (socket !== link || !online) return;
-      mode = infoMode?.mode === "daemon" || infoMode?.mode === "standalone" ? infoMode.mode : "";
       await reload();
       if (socket !== link || !online) return;
       restoreLayout();
-      const pending = [...tabs.values()].sort((a, b) => Number(b.id === focused) - Number(a.id === focused));
+      const priority = view => view.id === focused ? 0 : view.element.hidden ? 2 : 1;
+      const pending = [...tabs.values()].sort((a, b) => priority(a) - priority(b));
+      const total = pending.length;
+      let done = 0;
+      if (focused) restoring = "0/" + total;
+      health();
       async function resume() {
         while (pending.length && socket === link && online) {
           const tab = pending.shift();
@@ -2242,10 +2370,17 @@ function connect() {
           // A search filter or a page boundary must never decide which
           // already-open tabs can reattach to this same daemon.
           else await tab.join();
+          if (restoring && socket === link && online) {
+            restoring = ++done + "/" + total;
+            health();
+          }
         }
       }
       await Promise.all([resume(), resume()]);
       if (socket !== link || !online) return;
+      failures = 0;
+      restoring = null;
+      health();
       poll = setInterval(pollList, info.capabilities.includes("live_sessions") ? 2000 : 15000);
     })
     .catch(() => socket.socket.close());
@@ -2265,16 +2400,24 @@ $("login").onsubmit = async (e) => {
     $("error").textContent = t("invalid");
   }
 };
-$("logout").onclick = async () => {
+$("logout").onclick = () => {
+  if ([...tabs.values()].some(view => view.dirty())) $("confirmLogout").showModal();
+  else logout();
+};
+$("discardLogout").onclick = logout;
+async function logout() {
+  stopRetry();
+  $("connection").hidden = true;
   // Without the key nobody can use what the server may still remember.
   const done = post("/logout").catch(() => {});
   keep("");
+  link?.socket.close();
   link = null;
   lock();
   clearTabs();
   await done;
   location.replace("/");
-};
+}
 window.addEventListener("pagehide", () => {
   link?.socket.close();
 });

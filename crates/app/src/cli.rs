@@ -1009,6 +1009,14 @@ pub enum SessionCmd {
         #[arg(long)]
         notify: Option<bool>,
     },
+    /// Check every stored message without changing the conversation
+    Check {
+        session: String,
+    },
+    /// Verify restored messages and lift isolation without resuming work
+    Recover {
+        session: String,
+    },
     /// Continue a paused or stopped session
     Resume {
         session: String,

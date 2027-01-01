@@ -68,9 +68,15 @@ pub async fn check_for(app: &App, online: bool, purpose: Option<&str>) -> Value 
         if let Ok(Some(info)) = tokio::time::timeout(std::time::Duration::from_secs(2), info).await
             && let Some(n) = info["storage"]["pending_outcomes"].as_u64()
         {
-            let status = if n == 0 { "ok" } else { "warn" };
+            let healthy = n == 0
+                && info["storage"]["recovery_required"].as_u64().unwrap_or_default() == 0
+                && !matches!(info["storage"]["pressure"].as_str(), Some("critical" | "conserve" | "warn"));
+            let status = if healthy { "ok" } else { "warn" };
             let row = r.row("storage", "writer", status, view::writer_status(lang, &info["storage"]));
             row["pending_outcomes"] = json!(n);
+            for key in ["oldest_pending_ms", "recovery_required", "pressure"] {
+                row[key] = info["storage"][key].clone();
+            }
         }
     }
     let web = if running { crate::web::status(app) } else { json!({"state":"off"}) };

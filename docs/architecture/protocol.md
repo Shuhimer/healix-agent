@@ -587,3 +587,15 @@ interpret arbitrary reasoning fields as display text. In addition to
 OpenAI Responses summaries, the opt-in `openrouter_summaries` setting
 reads the [OpenRouter Chat summary type](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens)
 at the official endpoint. This setting adds no request parameter.
+
+### Conversation recovery
+
+With capability `session.recovery`, `session.check` reads a session's referenced
+messages. `session.recover` requires operator control and rechecks the same data
+before clearing a hold. Both take `session` and report `session`, `ok`, optional
+`issue`, `isolated` and `released`. Neither resumes a task. Session summaries
+may include `recovery_reason` (transcript_missing, transcript_invalid or
+transcript_access), `last_task_state` and the latest task's `recovery`.
+The storage object in `daemon.info` may include `oldest_pending_ms` (zero
+when empty), `pressure` (unknown, normal, warn, conserve or critical) and
+`recovery_required` (number of held conversations).

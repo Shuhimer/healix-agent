@@ -954,6 +954,17 @@ loads the next page. A plus after the count means more history is available.
 Live sessions remain searchable independently of the history limit.
 Older daemons may only match the folder name for live sessions.
 
+When the connection drops, leave the page open. It retries with a delay
+of up to 30 seconds. Choose **Reconnect now** to try sooner. A sleeping
+browser may pause timers. Returning to the page or regaining a network
+connection can wake a retry. Unsent text and images stay in this page's
+memory. Confirming sign-out or losing the login discards them.
+
+Choose the host at the bottom of the sidebar for **System status**. Review
+disk space, pending results and their age. Use **View sessions needing
+recovery** to narrow the list. **Show more** checks another page of
+history. Older servers may leave some counters unavailable.
+
 If a tab fails to connect, select the session again or use **Reconnect this
 tab**. A reconnect keeps the draft and your place in the conversation while
 the page stays open. Choose **Show earlier messages** to read an older page.
@@ -1268,3 +1279,12 @@ it can route repeated requests with a temporary random alias. Explicit
 session headers and cache keys take precedence. This shares a link between
 requests with the provider. It does not guarantee lower cost or latency.
 See [local comparisons](../development/interactive-workload.md).
+
+### A conversation needs recovery
+
+If the daemon cannot read a conversation during recovery, it holds that
+session and interrupts its work. Other sessions stay available. Run
+`healix session check NAME`. Preserve the original, restore the matching
+transcript as described in [Operations](../operations/README.md), then use
+`healix session recover NAME` to recheck and release it. Check external
+effects before using `healix task resume ID`. A release never resends a prompt.

@@ -4,6 +4,16 @@
 [Releasing](../../RELEASE.md) ·
 [Troubleshooting](../troubleshooting/README.md)
 
+## Browser connectivity
+
+Open **System status** from the host name to inspect storage warnings.
+The last sync time refers to the browser's session directory. Pending results
+are still waiting for a durable write. Check disk space and permissions
+before restarting a daemon. If the connection drops, leave the page open.
+Use **Reconnect now** when the network returns. A refused login requires
+a new code. A server identity change requires a fresh page. Read
+[ADR 107](../adr/0107-browser-reconnection.md) for the retry policy.
+
 ## From a check to a report
 
 1. A **monitor** looks at an interval. After `--failures` failures in a row it
@@ -176,3 +186,21 @@ in place. No extra conversations are selected for deletion under pressure.
 놓친 예약에는 설정된 누락 처리 정책이 적용됩니다. 공간을 확보한 뒤
 `data volume recovered` 로그를 확인하세요. 측정 실패 시 직전 상태를 유지합니다.
 정리는 작은 단위로 커밋하며 공간 부족을 이유로 삭제 대상을 늘리지 않습니다.
+
+### Recovery after a missing transcript
+
+Check `healix daemon status` and `healix doctor`. The writer reports pending
+outcomes, age of the oldest outcome, disk pressure and the number of held
+sessions. Avoid restarting while writes are outstanding. Free space on the
+data volume if critical, then wait for the next sample. Do not delete recovery
+markers. See [the recovery limits](../adr/0106-isolated-recovery.md).
+
+For each affected session, keep a copy of the original file. Restore the
+matching private transcript from a trusted copy while the daemon is stopped.
+Run `healix session check NAME`, then `healix session recover NAME` as the
+operator. Check for external changes before explicitly resuming any task.
+
+For a developer endurance run, use Node 24+, Playwright and Chromium.
+Run `node scripts/recovery-soak.cjs target/debug/healix 7200` from the repository.
+It uses a fresh temporary home, mock model, synthetic replay events and real
+daemon restarts. Pass 0 for a quick smoke test.

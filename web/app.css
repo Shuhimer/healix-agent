@@ -893,3 +893,51 @@ pre {
 .markdown th { background: var(--code); text-align: start; }
 .markdown .md-right { text-align: right; }
 .markdown .md-center { text-align: center; }
+
+/* Keep connection feedback visible when the sidebar has collapsed. */
+body {
+  display: flex;
+  flex-direction: column;
+}
+#workspace, #auth {
+  min-height: 0;
+  flex: 1;
+}
+#connection {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 12px;
+  font-size: 13px;
+  border-bottom: 1px solid var(--line);
+  background: var(--side);
+}
+#connectionNote {
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+#connection button, #health {
+  min-height: 44px;
+}
+#health {
+  display: block;
+  text-align: left;
+  border: none;
+  font-size: 13px;
+  flex: 1;
+  padding: 4px;
+}
+#healthStats {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 6px;
+}
+#healthStats dd {
+  margin: 0;
+  text-align: end;
+  overflow-wrap: anywhere;
+}
+#recoveries {
+  margin-top: 8px;
+}

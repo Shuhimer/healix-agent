@@ -317,7 +317,25 @@ async function exercise() {
         }
         send(data) {
           const { method, params } = JSON.parse(data);
+          if (method === "hello" && window.foreign) {
+            const result = { protocol: 1, server_id: "different-server" };
+            const id = JSON.parse(data).id;
+            return this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ id, result }) }));
+          }
+          if (method === "daemon.info" && window.storageSample) {
+            const result = { mode: "daemon", storage: window.storageSample };
+            const id = JSON.parse(data).id;
+            return this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ id, result }) }));
+          }
           if (method === "session.list" && params.page) {
+            if (window.recoveryExample && !params.cursor) {
+              const id = JSON.parse(data).id;
+              const result = { rows: [
+                { id: "problem", name: "Needs repair", workspace: "", recovery_reason: "transcript_missing" },
+                { id: "normal", name: "Another session", workspace: "" },
+              ] };
+              return this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ id, result }) }));
+            }
             window.historySearch = params.search;
             if (params.cursor) window.usedCursor = true;
           }
@@ -422,6 +440,53 @@ async function exercise() {
     await page.locator("#retryTab").click();
     await ready();
     assert.equal(await page.evaluate(() => window.submits), 0);
+    // Let the old retry budget expire with real browser network errors.
+    const outage = Math.max(22, Number(process.env.HEALIX_BROWSER_OUTAGE_SECONDS || 22));
+    await promptBox.fill("draft through a long outage");
+    await context.setOffline(true);
+    await page.evaluate(() => window.connection.close());
+    await sleep(outage * 1000);
+    assert.ok(await page.locator("#workspace").isVisible(), "A network outage must not sign a user out");
+    assert.ok(await page.locator("#reconnect").isVisible());
+    assert.ok(await promptBox.isDisabled());
+    await context.setOffline(false);
+    await ready();
+    assert.equal(await promptBox.inputValue(), "draft through a long outage");
+    assert.equal(await page.evaluate(() => window.submits), 0);
+    await page.locator("#logout").click();
+    await page.locator("#confirmLogout").waitFor();
+    await page.keyboard.press("Escape");
+    assert.equal(await promptBox.inputValue(), "draft through a long outage");
+    await promptBox.fill("");
+    console.log("Draft, sign-out protection and automatic return after " + outage + "s offline passed.");
+
+    // A synthetic diagnostic reply must expose only known counters, with no
+    // paths, command output or raw database error from an old daemon.
+    await page.evaluate(() => {
+      window.storageSample = {pressure:"conserve", pending_outcomes:2, oldest_pending_ms:18000,
+        recovery_required:3, error:"private diagnostic"};
+    });
+    await page.locator("#health").click();
+    await page.locator("#refreshHealth").click();
+    await page.locator("#healthPanel").getByText(/18s/).waitFor();
+    const health = await page.locator("#healthPanel").innerText();
+    assert.ok(!health.includes("private diagnostic"));
+    assert.match(health, /Pending results.*2/s);
+    assert.match(health, /Recovery required.*3/s);
+    await page.evaluate(() => { window.recoveryExample = true; });
+    await page.locator("#recoveries").click();
+    await session("Needs repair").getByText(/Transcript missing/).waitFor();
+    assert.equal(await session("Another session").count(), 0);
+    await page.evaluate(() => { window.recoveryExample = false; });
+    await page.locator("#scope").selectOption("all");
+    await session("retry-policy").waitFor();
+    await page.locator("#health").click();
+    await page.evaluate(() => { window.storageSample = {}; });
+    await page.locator("#refreshHealth").click();
+    await page.locator("#healthPanel").getByText("Unavailable", {exact:true}).first().waitFor();
+    await page.evaluate(() => { window.storageSample = null; });
+    await page.keyboard.press("Escape");
+    console.log("Storage delay and optional legacy diagnostics passed.");
     await page.evaluate(() => {
       const session = document.querySelector("main:has(#prompt)").dataset.session;
       const sub = window.watches.get(session);
@@ -1268,16 +1333,33 @@ async function exercise() {
     assert.equal(await promptBox.inputValue(), "draft survives reconnect");
     await page.setViewportSize({ width: 1340, height: 860 });
     await until(async () => await visiblePanes.count() === 4, "restore grid");
-    for (let i = 0; i < 20; i++) {
+    // Compare retained memory after collection, outside rendering timings.
+    // VM sizes differ across browsers and hosts. The transport invariants
+    // below are hard assertions, the samples are diagnostic.
+    const profiler = await context.newCDPSession(page);
+    async function retained() {
+      await profiler.send("HeapProfiler.collectGarbage");
+      const { usedSize } = await profiler.send("Runtime.getHeapUsage");
+      const { nodes, jsEventListeners } = await profiler.send("Memory.getDOMCounters");
+      return { bytes: usedSize, nodes, jsEventListeners };
+    }
+    const beforeReconnects = await retained();
+    for (let i = 0; i < 50; i++) {
       const before = await page.evaluate(() => {
         window.connection.close();
         return window.subscriptions;
       });
+      if (i >= 20) {
+        await page.waitForFunction(() => window.connection.readyState === WebSocket.CLOSED);
+        await page.evaluate(() => document.querySelector("#reconnect").click());
+      }
       await page.waitForFunction(n => window.subscriptions >= n + 8, before);
       await ready();
       assert.equal(await promptBox.inputValue(), "draft survives reconnect");
       assert.equal(await page.evaluate(() => window.connection.subscriptions.size), 8);
     }
+    console.log({ beforeReconnects, afterFiftyReconnects: await retained() });
+    await profiler.detach();
     assert.deepEqual(await page.evaluate(() => [window.submits, window.decisions]), baseline);
     await promptBox.fill("");
     assert.equal(await layoutButton("pin").getAttribute("aria-pressed"), "true");
@@ -1292,7 +1374,7 @@ async function exercise() {
       await page.locator(".layout-tab").filter({hasText:"slot-" + i}).locator("[data-layout=close]").click();
     }
     await page.waitForFunction(() => window.connection.subscriptions.size === 3);
-    console.log("Eight tabs and twenty reconnects passed without duplicate requests or subscriptions.");
+    console.log("Eight tabs and fifty reconnects passed without duplicate requests or subscriptions.");
 
     const series = run("session", "list").find((s) => s.name === "retry-policy");
     await session("retry-policy").click();
@@ -1415,6 +1497,25 @@ async function exercise() {
     assert.equal(await handshake(url, both), 401);
     assert.equal((await page.context().cookies()).length, 0);
     console.log("Logout and storage checks passed.");
+
+    // Even a connection the gateway authenticates cannot restore tabs on a
+    // different server. Simulate only the changed server hello.
+    await page.locator("#code").fill(run("web", "login").code);
+    await page.locator("#code").press("Enter");
+    await page.locator("#new").waitFor();
+    await session("migration-plan").click();
+    await ready();
+    const subscriptions = await page.evaluate(() => {
+      window.foreign = true;
+      window.connection.close();
+      return window.subscriptions;
+    });
+    await page.locator("#login").waitFor();
+    assert.match(await page.locator("#error").innerText(), /server changed/);
+    assert.deepEqual(await stored(), [0, []]);
+    assert.equal(await page.evaluate(() => window.subscriptions), subscriptions);
+    assert.deepEqual(unexpected, []);
+    console.log("A changed server identity stopped reconnect before resubscription.");
   } finally {
     db?.close();
     follow?.kill();

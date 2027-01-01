@@ -793,6 +793,17 @@ impl Server {
                 counts.entry(r["s"].as_str().unwrap_or("").into()).or_default()[i] = r["n"].as_i64().unwrap_or(0);
             }
         }
+        // Two indexed lookups per session. Never scan or return the task body.
+        let mut latest = HashMap::new();
+        for entry in self.rt.db.rows(
+            "SELECT p.value AS session, t.state AS last_task_state, t.recovery, k.value AS recovery_reason
+             FROM json_each(?1) p LEFT JOIN kv k ON k.key='session.quarantine.'||p.value
+             LEFT JOIN agent_tasks t ON t.rowid=(
+               SELECT rowid FROM agent_tasks WHERE session_id=p.value ORDER BY created_at DESC,rowid DESC LIMIT 1)",
+            [&scope],
+        )? {
+            latest.insert(entry["session"].as_str().unwrap_or_default().to_owned(), entry);
+        }
         // A directory refresh must not read transcripts or compute the
         // current step of every session in history on each page.
         let mut steps = if directory_client.is_some() { HashMap::new() } else { self.step_counts(&scope)? };
@@ -837,6 +848,13 @@ impl Server {
                     "input_tokens": s.input_tokens, "output_tokens": s.output_tokens, "cached_tokens": s.cached_tokens,
                     "created_at": s.created_at, "updated_at": s.updated_at,
                 });
+                if let Some(mut info) = latest.remove(&s.id) {
+                    for field in ["last_task_state", "recovery", "recovery_reason"] {
+                        if info[field].is_string() {
+                            row[field] = info[field].take();
+                        }
+                    }
+                }
                 if let Some(client) = directory_client {
                     row["controlled_by_me"] = json!(leases.get(&s.id).is_some_and(|l| l.client == client && l.gone_since.is_none()));
                 }

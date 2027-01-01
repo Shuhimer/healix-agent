@@ -7,6 +7,10 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Keep reconnecting after extended browser outages. Prioritize visible
+  sessions, confirm sign-out with pending input and show disk pressure,
+  buffered outcomes and sessions needing recovery.
+
 - Retry a failed browser tab without submitting a prompt. Keep the reading
   position on reconnect, page through older messages and search session
   history on the daemon. Show delayed submissions and storage contention.
@@ -24,6 +28,12 @@ versions follow [Semantic Versioning](https://semver.org/).
   an image before sending it from a phone or desktop.
 
 ### Fixed
+
+- Retry crash-history cleanup when a database writer spans the two-minute
+  startup checkpoint. Keep the daemon available during contention.
+- Isolate unreadable conversations during daemon recovery. Check and release
+  restored sessions explicitly. Protect the first terminal write and report
+  recovery holds, pending outcome age and disk pressure.
 
 - Keep other web sessions accessible during database contention. Report
   pending task outcomes and block automatic replay after a failed final
