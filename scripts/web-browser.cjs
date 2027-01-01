@@ -1278,6 +1278,13 @@ async function exercise() {
     await page.locator("#latest").click();
     await page.waitForFunction(() => document.querySelector("#feed").innerText.includes("Batch event 10000"));
     console.log("Older rows, reader position and unsent input survived reconnect.");
+    await page.locator("#findToggle").click();
+    await lookup.fill("Batch event 9750");
+    await page.locator("#feed .find-match").filter({ hasText: "Batch event 9750" }).waitFor();
+    assert.ok(await page.locator("#feed article").count() <= 140);
+    await page.keyboard.press("Escape");
+    await page.locator("#latest").click();
+    await page.waitForFunction(() => document.querySelector("#feed").innerText.includes("Batch event 10000"));
     await layoutButton("right").click();
     await until(async () => await visiblePanes.count() === 2, "two live feeds");
     const second = page.locator('main[data-session="' + demo.id + '"]');

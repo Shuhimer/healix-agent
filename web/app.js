@@ -936,7 +936,9 @@ function pane(sid, summary, watch = false) {
   let match = null;
   function findMatch(step = 0, jump = false) {
     const query = search.value.trim().toLocaleLowerCase();
-    const rows = records;
+    // Include the earlier page currently on screen even when its rows
+    // have aged out of the rolling timeline.
+    const rows = reading ? [...new Set([...reading.rows, ...records])] : records;
     const hits = query ? rows.filter(row => [row.title, row.text].some(value =>
       typeof value === "string" && value.toLocaleLowerCase().includes(query))) : [];
     const current = hits.indexOf(match);
@@ -947,10 +949,11 @@ function pane(sid, summary, watch = false) {
     $("findPrevious").disabled = $("findNext").disabled = !hits.length;
     if (!match) return;
     if (!mounted.has(match)) {
-      limit = Math.max(limit, records.length - records.indexOf(match));
-      mounted.clear();
-      feed.replaceChildren();
-      render();
+      const index = records.indexOf(match);
+      if (index < 0) return;
+      const start = Math.max(0, index - limit + 1);
+      showPage(index >= records.length - limit ? null
+        : { rows: records.slice(start, start + limit), more: start > 0 || trimmed });
     }
     const row = mounted.get(match);
     if (!row) return;
