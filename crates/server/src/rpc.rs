@@ -38,6 +38,7 @@ pub const CAPABILITIES: &[&str] = &[
     "tasks.limits",
     "summary",
     "events.resume",
+    "event.batch",
     "snapshot",
     "snapshot.task_pages",
     "live_sessions",

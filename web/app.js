@@ -68,6 +68,53 @@ function button(text, action, cls = "") {
   b.onclick = action;
   return b;
 }
+// The reader owns no actions against a session. Its contents are discarded
+// on close, including when a decision or the connection changes.
+const reader = $("reader"), content = $("readerContent");
+let owner = null;
+function openReader(title, element, rearm) {
+  if (reader.open) return;
+  $("readerTitle").textContent = title;
+  content.replaceChildren(element);
+  owner = rearm;
+  reader.showModal();
+  for (const view of tabs.values()) view.rearm();
+}
+reader.onclose = () => {
+  if (reader.open) return;
+  content.replaceChildren();
+  owner = null;
+  for (const view of tabs.values()) view.rearm();
+};
+function expandText(label, source, rearm) {
+  const control = button(t("expand"), () => {
+    openReader(t(label), node("pre", "", source.textContent), rearm);
+  }, "expand-text");
+  control.dataset.t = "expand";
+  return control;
+}
+function codeControls(pre, lines) {
+  const code = pre.querySelector("code");
+  const actions = node("div", "code-actions");
+  const copy = button(t("copyCode"), async () => {
+    try {
+      await navigator.clipboard.writeText(code.textContent);
+      copy.textContent = t("copied");
+    } catch { copy.textContent = t("copyFallback"); }
+  });
+  copy.dataset.t = "copyCode";
+  actions.append(copy, expandText("codeBlock", code));
+  if (lines >= 32 || code.textContent.length > 4000) {
+    const block = node("details", "long-code");
+    block.append(node("summary", "", t("codeBlock") + " · " + lines.toLocaleString(lang) + " " + t("lines")));
+    pre.replaceWith(block);
+    block.append(actions, pre);
+  } else pre.before(actions);
+}
+function timeSince(date) {
+  const elapsed = Date.now() - Date.parse(date);
+  return elapsed >= 0 ? Math.floor(elapsed / 1000) + " s" : "";
+}
 function menu(open) {
   $("workspace").classList.toggle("menu", open);
   $("menu").setAttribute("aria-expanded", String(open));
@@ -126,14 +173,34 @@ function group(s) {
   if (s.processes || s.agents || working(s) || s.state === "running") return "busy";
   return "connectedOnly";
 }
+const favorites = new Set();
+const visited = new Set();
+const historyScopes = new Set(["all", "projects", "completed", "failed"]);
+const outcomes = { completed: "activityDone", failed: "activityFailed" };
+function latestState(s) {
+  return tabs.get(s.id)?.outcome() || s.last_task_state;
+}
 function list() {
   const term = $("search").value.toLocaleLowerCase();
   const scope = $("scope").value;
   const entries = sessions.filter((s) => {
-    if (scope !== "all" && (scope === "live" ? !live.has(s.id) : scope !== group(s))) return false;
+    if (scope === "favorites") {
+      if (!favorites.has(s.id)) return false;
+    } else if (scope === "recent") {
+      if (!visited.has(s.id)) return false;
+    } else if (scope === "unread") {
+      if (!tabs.get(s.id)?.describe().unread) return false;
+    } else if (Object.hasOwn(outcomes, scope)) {
+      if (latestState(s) !== scope || working(s)) return false;
+    } else if (scope !== "all" && scope !== "projects" && (scope === "live" ? !live.has(s.id) : scope !== group(s))) return false;
     return !term || [s.name, s.title, s.workspace, s.id].some(value => value?.toLocaleLowerCase().includes(term));
   });
-  const moreHistory = scope === "all" && historyQuery === $("search").value && historyCursor;
+  if (scope === "projects") entries.sort((a,b) => (a.workspace || "").localeCompare(b.workspace || ""));
+  if (scope === "recent") {
+    const order = new Map([...visited].map((id,i) => [id,i]));
+    entries.sort((a,b) => order.get(b.id) - order.get(a.id));
+  }
+  const moreHistory = historyScopes.has(scope) && historyQuery === $("search").value && historyCursor;
   $("count").textContent = entries.length + (moreHistory ? "+" : "");
   const coverage = !online || stale
     ? t("stale")
@@ -144,8 +211,15 @@ function list() {
   if ($("coverage").textContent !== caption) $("coverage").textContent = caption;
   const focusedItem = document.activeElement;
   const frag = document.createDocumentFragment();
-  let restore;
+  let restore, project;
+  if (!entries.length && !moreHistory) frag.append(node("p", "no-sessions", t("noSessions")));
   for (const s of entries.slice(0, pageSize)) {
+    if (scope === "projects" && project !== s.workspace) {
+      project = s.workspace;
+      const heading = node("h3", "project-name", seen(project || t("cwd")));
+      heading.title = heading.textContent;
+      frag.append(heading);
+    }
     const row = node("div", "entry");
     row.dataset.id = s.id;
     const item = button("", guarded(() => attach(s.id)), "session");
@@ -157,7 +231,10 @@ function list() {
     if (state && s.controller) detail.push(t("controller") + " " + seen(s.controller));
     if (s.agents) detail.push(t("agents") + " " + s.agents);
     item.title = detail.join(" · ");
-    const label = state ? t(state) : s.updated_at?.slice(0, 10) || t("history");
+    const outcome = outcomes[latestState(s)];
+    const label = outcome && (!state || state === "connectedOnly") ? t(outcome)
+      : state ? t(state) : s.updated_at?.slice(0, 10) || t("history");
+    if (tabs.get(s.id)?.describe().unread) detail.push(t("tabUnread"));
     item.append(
       node("span", "dot " + (state === "waiting" ? "wait" : state)),
       node("b", "", name),
@@ -171,8 +248,17 @@ function list() {
       watch.disabled = !online;
       row.append(watch);
     }
+    const favorite = button(favorites.has(s.id) ? "★" : "☆", () => {
+      if (!favorites.delete(s.id)) favorites.add(s.id);
+      remember();
+      list();
+    }, "favorite");
+    favorite.setAttribute("aria-pressed", String(favorites.has(s.id)));
+    favorite.setAttribute("aria-label", t("favorites") + " · " + name);
+    row.append(favorite);
     if (focusedItem?.parentElement?.dataset.id === s.id)
-      restore = focusedItem.classList.contains("watch") ? row.lastElementChild : item;
+      restore = focusedItem.classList.contains("favorite") ? favorite
+        : focusedItem.classList.contains("watch") ? row.querySelector(".watch") || item : item;
     frag.append(row);
   }
   if (entries.length > pageSize || moreHistory) {
@@ -203,7 +289,7 @@ $("scope").onchange = $("search").oninput = () => {
   $("sessions").scrollTop = 0;
   list();
   clearTimeout(searchTimer);
-  if (hello?.capabilities.includes("session_pages") && $("scope").value === "all") {
+  if (hello?.capabilities.includes("session_pages") && historyScopes.has($("scope").value)) {
     // Typing filters known sessions immediately, then searches older history.
     searchTimer = setTimeout(() => { if (online) guarded(reload)(); }, 160);
   }
@@ -320,6 +406,7 @@ const desk = layout($("desk"), t, {
   open: picker,
   newSession: () => $("new").click(),
   visibility: () => queueMicrotask(visibility),
+  remember,
 });
 const attention = inbox(t, guarded(id => attach(id)));
 function updateInbox() {
@@ -382,6 +469,11 @@ function focus(id) {
   if (!tabs.has(id)) return;
   for (const el of $("desk").querySelectorAll("[data-part][id]")) el.removeAttribute("id");
   focused = id;
+  if (id) {
+    visited.delete(id);
+    visited.add(id);
+    if (visited.size > 100) visited.delete(visited.values().next().value);
+  }
   for (const el of tabs.get(id).element.querySelectorAll("[data-part]")) el.id = el.dataset.part;
   updateTabs();
   desk.show(id);
@@ -423,6 +515,7 @@ async function closeTab(id) {
   if (!tabs.size) placeholder();
   else if (id === focused) focus(tabs.keys().next().value);
   else updateTabs();
+  list();
   if (!online) return;
   const socket = link;
   closing.add(id);
@@ -443,7 +536,79 @@ function placeholder() {
   translate();
   blank.refresh();
 }
+// Layout memory is opt-in, origin and tab scoped, and contains only
+// opaque IDs and geometry. A restored pane never takes control.
+const layoutKey = "healix.layout";
+const rememberBox = $("rememberTabs");
+let layoutLoaded = false, savedLayout = "";
+function forget() {
+  rememberBox.checked = false;
+  savedLayout = "";
+  try { sessionStorage.removeItem(layoutKey); } catch {}
+}
+function remember() {
+  if (!layoutLoaded || !rememberBox.checked || !hello) return;
+  const generated = id => /^ses_[0-9a-f]{32}$/.test(id);
+  const ids = [...tabs.keys()].filter(Boolean);
+  const selected = [...favorites].filter(generated).slice(-100);
+  if (!/^srv_[0-9a-f]{32}$/.test(hello.server_id) || !ids.every(generated)) return forget();
+  const next = JSON.stringify({ server: hello.server_id, ids, favorites: selected, ...desk.snapshot() });
+  if (next === savedLayout) return;
+  try {
+    sessionStorage.setItem(layoutKey, next);
+    savedLayout = next;
+  } catch {
+    forget();
+    tabs.get(focused)?.notice(t("noLayoutStorage"));
+  }
+}
+rememberBox.onchange = () => rememberBox.checked ? remember() : forget();
+function restoreLayout() {
+  if (layoutLoaded) return;
+  layoutLoaded = true;
+  let data;
+  try {
+    data = JSON.parse(sessionStorage.getItem(layoutKey));
+  } catch { return forget(); }
+  if (!data || data.server !== hello.server_id || !tabs.has("") ||
+      ![data.ids, data.slots, data.pins, data.favorites].every(Array.isArray)) return forget();
+  const known = new Map(sessions.map(s => [s.id, s]));
+  const valid = id => /^ses_[0-9a-f]{32}$/.test(id) && known.has(id);
+  const ids = new Set(data.ids.slice(0, 8).filter(valid));
+  for (const id of data.favorites.slice(0, 100)) if (valid(id)) favorites.add(id);
+  if (ids.size) {
+    tabs.get("").dispose();
+    tabs.delete("");
+    for (const id of ids) tabs.set(id, pane(id, known.get(id), true));
+    focus(ids.has(data.active) ? data.active : ids.values().next().value);
+    desk.restore(data, ids);
+    translate();
+    visibility();
+  }
+  rememberBox.checked = true;
+  remember();
+  list();
+}
+$("closeDone").onclick = guarded(async () => {
+  // Do not close anything with unsent work, activity, decisions or a pin.
+  const control = $("closeDone");
+  if (control.disabled || !online) return;
+  const socket = link;
+  control.disabled = true;
+  try {
+    for (const [id, view] of [...tabs]) {
+      if (!online || socket !== link) break;
+      if (!id || tabs.get(id) !== view || desk.pinned(id) || view.dirty() || view.summary()?.tasks ||
+          view.summary()?.approvals || view.attention()?.status !== "" || view.outcome() !== "completed") continue;
+      await closeTab(id);
+    }
+  } finally { control.disabled = false; }
+});
 function clearTabs() {
+  layoutLoaded = false;
+  favorites.clear();
+  visited.clear();
+  forget();
   attention.reset();
   for (const view of tabs.values()) view.dispose();
   tabs.clear();
@@ -473,7 +638,7 @@ window.addEventListener("beforeunload", (e) => {
   }
 });
 // A frame timestamp is shared across all panes. Stagger large replays,
-// but let a pane catch up after 240 ms even on a slow display.
+// prioritizing the active pane while keeping live decisions immediate.
 let paintedBurstAt = -1;
 function pane(sid, summary, watch = false) {
   const element = template.cloneNode(true);
@@ -518,8 +683,14 @@ function pane(sid, summary, watch = false) {
     decision = $("decision");
   scroll.onscroll = () => {
     if (visible) {
+      const bottom = nearBottom();
+      // Keep a single window when the reader scrolls up. A resize alone
+      // (for example, switching to a grid) must not freeze a live tail.
+      if (!reading && !bottom && scroll.scrollTop < savedTop && mounted.size >= limit) {
+        reading = { rows: [...mounted.keys()], more: !!$("older"), frozen: true };
+      } else if (reading?.frozen && bottom) showPage(null);
       savedTop = scroll.scrollTop;
-      $("latest").hidden = !reading && nearBottom();
+      $("latest").hidden = !reading && bottom;
     }
   };
   function canAct() {
@@ -528,7 +699,7 @@ function pane(sid, summary, watch = false) {
   const supportsImages = () => !!hello?.capabilities.includes("images") && typeof createImageBitmap === "function";
   const imageAllowed = () => canAct() && supportsImages() &&
     !active && !waiting.length && !question && !delivery.pending;
-  const image = imageDraft({ $, t, allowed: imageAllowed, sync, notice });
+  const image = imageDraft({ $, t, allowed: imageAllowed, sync, notice, openReader });
   const activity = sessionActivity(sid);
   const panel = $("activityPanel"), listBox = panel.querySelector("section"), find = panel.querySelector("input");
   const labels = { all:"activityAll", agents:"agents", jobs:"activityJobs", thought:"activityThinking",
@@ -560,7 +731,8 @@ function pane(sid, summary, watch = false) {
     const lead = running[0] || rows[0];
     panel.querySelector("summary small").textContent = seen(pending
       ? [t("approval"), pending.agent_role, pending.tool].filter(Boolean).join(" · ")
-      : lead ? [t(states[lead.state]),title(lead)].join(" · ") : "");
+      : lead ? [t(states[lead.state]),title(lead),activity.active(lead) && timeSince(lead.start),
+          lead.code != null && t("activityExit")+" "+lead.code].filter(Boolean).join(" · ") : "");
     panel.querySelector("summary b").textContent = !attached ? t("activityUnknown")
       : running.length ? String(running.length) : String(rows.filter(once).length);
     if (!panel.open || !visible || panel.hidden) return;
@@ -597,10 +769,9 @@ function pane(sid, summary, watch = false) {
       el.row = row;
       el.dataset.state = row.state;
       const [summary, info, actions, output] = el.children;
-      const since = Date.parse(row.start);
       const metric = [
-        activity.active(row) && Number.isFinite(since) && Date.now() >= since &&
-          Math.floor((Date.now() - since) / 1000) + " s",
+        activity.active(row) && timeSince(row.start),
+        activity.active(row) && row.lastOutput && timeSince(row.lastOutput) && t("lastOutput") + " " + timeSince(row.lastOutput),
         row.timedOut && t("activityTimeout"),
         row.signal != null && t("activitySignal")+" "+row.signal,
         row.code != null && t("activityExit")+" "+row.code,
@@ -629,6 +800,7 @@ function pane(sid, summary, watch = false) {
       if (actions.dataset.key !== signature) {
         actions.dataset.key = signature;
         actions.replaceChildren();
+        if (row.group === "jobs" || row.group === "agents") actions.append(expandText(labels[row.group], output));
         if (row.instance && detailLive()) actions.append(button(t("activityRefresh"), () => readBackground(el.row)));
         if (movable) {
           const move = button(t("activityMove"), guarded(async () => {
@@ -861,6 +1033,25 @@ function pane(sid, summary, watch = false) {
       guarded(reload)();
     },
   });
+  const phases = {
+    waiting_for_model: "modelWaiting", thinking: "activityThinkingLive", responding: "modelResponding",
+  };
+  function workState() {
+    if (!attached) return t(connectionState());
+    if (waiting.length || question) return t("waiting");
+    if (active) {
+      if (current?.tool) return seen(current.tool);
+      return t(phases[current?.activity] || "busy");
+    }
+    if (current?.agents) return t("agents") + " " + current.agents;
+    return t(outcomes[outcome || current?.last_task_state] || "idle");
+  }
+  function showWork() {
+    const label = [!canAct() && attached && t("readonly"), workState(),
+      Number.isSafeInteger(current?.changed_files) && t("changedFiles") + " " + current.changed_files]
+      .filter(Boolean).join(" · ");
+    if ($("activity").textContent !== label) $("activity").textContent = label;
+  }
   function updateTask(id) {
     if (running !== id) choice.value = preferred;
     running = id;
@@ -898,9 +1089,7 @@ function pane(sid, summary, watch = false) {
         : item.value !== "queue" && !guarded;
     }
     draft.placeholder = t(active && choice.value === "join" ? "join" : "message");
-    $("activity").textContent = t(
-      !attached ? connectionState() : view ? "readonly" : question || waiting.length ? "waiting" : active ? "busy" : "idle",
-    );
+    showWork();
     pickerSettings.sync();
     $("title").textContent = current?.name || t("select");
     $("path").textContent = current?.workspace || "";
@@ -989,16 +1178,28 @@ function pane(sid, summary, watch = false) {
     e.preventDefault();
     findMatch(e.altKey ? 0 : e.shiftKey ? -1 : 1, e.altKey);
   };
-  let taskFailed = false;
+  let taskFailed = false, outcome = "";
 
   function showDiff(parent, diff) {
     const pre = node("pre");
     const parts = seen(diff).split(/(?=^[-+])|(?<=\n)(?=[^-+])/m);
-    const rest = parts.splice(5000).length;
-    for (const part of parts) {
-      pre.append(node("span", part.startsWith("+") ? "add" : part.startsWith("-") ? "remove" : "", part));
+    const approving = parent === decision;
+    const rest = approving ? parts.splice(5000).length : 0;
+    const more = button(t("moreDiff"), addLines);
+    let offset = 0;
+    function addLines() {
+      const end = Math.min(parts.length, offset + (approving ? 5000 : 400));
+      const fragment = document.createDocumentFragment();
+      for (; offset < end; offset++) {
+        const part = parts[offset];
+        fragment.append(node("span", part.startsWith("+") ? "add" : part.startsWith("-") ? "remove" : "", part));
+      }
+      pre.append(fragment);
+      more.hidden = offset === parts.length;
     }
+    addLines();
     parent.append(pre);
+    if (!approving) parent.append(more, button(t("expand"), () => openReader(t("changes"), node("pre", "", parts.join(""))), "expand-text"));
     if (rest) parent.append(node("p", "cut", t("cut").replace("{n}", rest.toLocaleString(lang))));
     return !rest;
   }
@@ -1107,7 +1308,7 @@ function pane(sid, summary, watch = false) {
     if (shown && left > 0) arming = setTimeout(arm, left + 1);
   }
   function meant() {
-    return !!shown && !sending && visible && !document.hidden && performance.now() - since >= PAUSE;
+    return !!shown && !reader.open && !owner && !sending && visible && !document.hidden && performance.now() - since >= PAUSE;
   }
   function rearm() {
     // Nobody read it while the tab was behind another.
@@ -1123,6 +1324,7 @@ function pane(sid, summary, watch = false) {
     const parts = [acts, epoch, lang, a, a ? null : q, a?.deny_options ? running : null];
     if (acts && parts.every((x, i) => x === drawn[i])) return arm();
     drawn = parts;
+    if (owner === rearm) reader.close();
     decision.replaceChildren();
     decision.hidden = true;
     allow = () => {};
@@ -1181,6 +1383,11 @@ function pane(sid, summary, watch = false) {
         said("pre", String(a.tool) + " " + JSON.stringify(a.args, null, 2)),
         said("p", t("reason") + " " + (a.reason || a.context?.summary || "")),
       );
+      const wait = node("time");
+      wait.dateTime = a.requested_at || "";
+      wait.textContent = timeSince(wait.dateTime);
+      if (wait.textContent) decision.firstElementChild.append(" · ", wait);
+      decision.insertBefore(expandText("approval", decision.querySelector("pre"), rearm), decision.querySelector("pre").nextSibling);
       if (a.context?.why) decision.append(said("p", t("why") + ": " + a.context.why));
       const whole = !a.context?.diff || showDiff(decision, a.context.diff);
       if (!whole) decision.append(node("p", "", t("terminal")));
@@ -1271,6 +1478,7 @@ function pane(sid, summary, watch = false) {
   const limit = 140;
   let frame = 0,
     burst = 0,
+    sampled = 0,
     painted = 0,
     trimmed = false,
     reading = null,
@@ -1278,13 +1486,9 @@ function pane(sid, summary, watch = false) {
   const { records, push, reset, trim } = timeline({
     t,
     budget: () => Math.floor(12000 / Math.max(1, tabs.size)),
-    evict(gone) {
-      if (!reading?.rows.includes(gone)) {
-        mounted.get(gone)?.remove();
-        mounted.delete(gone);
-      }
-      trimmed = true;
-    },
+    // The mounted window is bounded independently. Retire its rows only
+    // during a paint, so evictions cannot blank a pane between two frames.
+    evict() { trimmed = true; },
   });
   function resetFeed() {
     reset();
@@ -1375,7 +1579,10 @@ function pane(sid, summary, watch = false) {
   // a burst. Interactive decisions and status changes bypass this delay.
   function paintFeed(now) {
     if (burst >= 24) {
-      if (now - painted < 120 || (paintedBurstAt === now && now - painted < 240)) {
+      const arriving = sampled !== burst;
+      sampled = burst;
+      const due = now - painted >= (sid === focused ? 220 : 380);
+      if ((arriving && !due) || paintedBurstAt === now) {
         frame = requestAnimationFrame(paintFeed);
         return;
       }
@@ -1385,9 +1592,9 @@ function pane(sid, summary, watch = false) {
   }
   function render() {
     cancelAnimationFrame(frame);
-    frame = burst = 0;
+    frame = burst = sampled = 0;
     painted = performance.now();
-    const bottom = !reading && nearBottom();
+    const bottom = !reading && (mounted.size >= limit || nearBottom());
     $("latest").hidden = !reading && bottom;
     if (!records.length && !reading) {
       empty();
@@ -1420,7 +1627,7 @@ function pane(sid, summary, watch = false) {
           el.append(label);
         }
         const body = node("div", "body");
-        if (r.kind === "assistant" || r.kind === "user") markdown(body, r.text);
+        if (r.kind === "assistant" || r.kind === "user") markdown(body, r.text, codeControls);
         else body.textContent = r.text;
         el.append(body);
       }
@@ -1452,13 +1659,25 @@ function pane(sid, summary, watch = false) {
     if (e.session !== sid || (e.seq && e.seq <= last)) return;
     if (e.seq) last = e.seq;
     const p = e.payload || {};
-    if (activity.push(e, snapshot) && !snapshot) {
+    if (!e.kind.startsWith("message.") && activity.push(e, snapshot) && !snapshot) {
       paintActivity();
       if (e.kind === "command.finished") stopping.delete("c:" + p.attempt_id);
       if (e.kind === "agent.updated" && p.state !== "running") stopping.delete("a:" + p.run_id);
     }
     push(e.kind, p, e.seq);
     if (snapshot) return;
+    if (current && active && e.task === running) {
+      const phase = e.kind === "thinking.started" ? "thinking"
+        : e.kind === "thinking.completed" ? "waiting_for_model"
+        : e.kind === "message.delta" ? "responding"
+        : e.kind.startsWith("tool.") ? p.activity : "";
+      if (phase && (phase !== current.activity || p.active_tool !== undefined)) {
+        current = { ...current, activity: phase, tool: p.active_tool || "",
+          changed_files: p.changed_files ?? current.changed_files };
+        showWork();
+        scheduleTabs();
+      }
+    }
     if (e.kind === "approval.scope_ended") {
       current.auto_approve = null;
       sync();
@@ -1490,6 +1709,7 @@ function pane(sid, summary, watch = false) {
     }
     if (e.kind.startsWith("task.") || e.kind.startsWith("session.")) {
       if (e.kind.startsWith("task.")) {
+        if (!running || running === (e.task || p.id)) outcome = p.state;
         // A queued task or the end of an input that joined the active
         // task does not change the target of a busy action.
         const id = e.task || p.id;
@@ -1509,7 +1729,8 @@ function pane(sid, summary, watch = false) {
       clearTimeout(refresh);
       refresh = setTimeout(guarded(reload), 180);
     }
-    if (visible && !reading) {
+    if (visible && !reading && (e.kind.startsWith("message.") || e.kind.startsWith("tool.")
+        || e.kind === "shell.completed" || e.kind === "task.failed")) {
       burst++;
       if (!frame) frame = requestAnimationFrame(paintFeed);
     }
@@ -1552,6 +1773,7 @@ function pane(sid, summary, watch = false) {
     });
     if (key !== epoch) return;
     current = a.session;
+    outcome = current.last_task_state || "";
     control = a.mode === "interactive";
     observe = !control;
     preferred = a.while_busy !== "queue" && hello.capabilities.includes("tasks.join") ? "join" : "queue";
@@ -1581,7 +1803,9 @@ function pane(sid, summary, watch = false) {
     if (visible) restorePosition();
     sub = crypto.randomUUID();
     try {
-      await socket.call("event.subscribe", { sub, filter: { session: sid, exclude: ["command.output","agent.output"] }, after: a.seq });
+      const request = { sub, filter: { session: sid, exclude: ["command.output","agent.output"] }, after: a.seq };
+      if (hello.capabilities.includes("event.batch")) request.batch_events = true;
+      await socket.call("event.subscribe", request);
     } catch (error) {
       socket.socket.close();
       throw error;
@@ -1799,6 +2023,12 @@ function pane(sid, summary, watch = false) {
     list();
     for (const view of tabs.values()) view.translate();
   };
+  const tick = setInterval(() => {
+    if (!visible || !online || !attached || document.hidden) return;
+    const wait = decision.querySelector("time");
+    if (wait) wait.textContent = timeSince(wait.dateTime);
+    if (active || panel.open || current?.agents || current?.processes) paintActivity();
+  }, 1000);
   function disconnect() {
     if (detailSub && online && attached) link.call("event.unsubscribe",{sub:detailSub}).catch(()=>{});
     detailSub = "";
@@ -1813,7 +2043,10 @@ function pane(sid, summary, watch = false) {
     commands.reset();
     drawChoice();
     sync();
-    if (sid === focused) $("files").close();
+    if (sid === focused) {
+      reader.close();
+      $("files").close();
+    }
     notice(t("offline"));
   }
   return {
@@ -1841,10 +2074,9 @@ function pane(sid, summary, watch = false) {
       unread,
       approvals: waiting.length + Number(!!question),
       readonly: !control,
-      state: (current?.auto_approve ? t("auto") + " · " : "") + t(
-        !attached ? connectionState() : waiting.length || question ? "waiting" : active ? "busy" : "idle",
-      ),
+      state: (current?.auto_approve ? t("auto") + " · " : "") + workState(),
     }),
+    outcome: () => active ? "running" : outcome || current?.last_task_state,
     revision: () => controlRevision,
     refresh(row, revision) {
       if (row) {
@@ -1892,6 +2124,7 @@ function pane(sid, summary, watch = false) {
       image.clear();
       disconnect();
       clearTimeout(arming);
+      clearInterval(tick);
       cancelAnimationFrame(activityFrame);
       resetFeed();
       element.remove();
@@ -1906,6 +2139,7 @@ const KEY = "healix.key";
 let key = "";
 try {
   key = sessionStorage.getItem(KEY) || "";
+  if (!key) forget();
 } catch {
   // Storage is off. The login lasts until a reload.
 }
@@ -1999,6 +2233,7 @@ function connect() {
       mode = infoMode?.mode === "daemon" || infoMode?.mode === "standalone" ? infoMode.mode : "";
       await reload();
       if (socket !== link || !online) return;
+      restoreLayout();
       const pending = [...tabs.values()].sort((a, b) => Number(b.id === focused) - Number(a.id === focused));
       async function resume() {
         while (pending.length && socket === link && online) {

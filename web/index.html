@@ -50,8 +50,20 @@
           <option value="live" data-t="live"></option>
           <option value="waiting" data-t="waiting"></option>
           <option value="busy" data-t="busy"></option>
+          <option value="favorites" data-t="favorites"></option>
+          <option value="projects" data-t="byProject"></option>
+          <option value="recent" data-t="recentActivity"></option>
+          <option value="unread" data-t="tabUnread"></option>
+          <option value="completed" data-t="activityDone"></option>
+          <option value="failed" data-t="activityFailed"></option>
           <option value="connectedOnly" data-t="connectedOnly"></option>
         </select>
+        <details class="workspace-settings">
+          <summary id="workspaceOptions" data-t="workspaceOptions"></summary>
+          <label><input id="rememberTabs" type="checkbox" autocomplete="off" /> <span data-t="rememberTabs"></span></label>
+          <small data-t="rememberHint"></small>
+          <button id="closeDone" data-t="closeDone"></button>
+        </details>
         <div id="coverage" role="status"></div>
         <div class="eyebrow"><span data-t="sessions"></span><span id="count"></span></div>
         <nav id="sessions" data-label="sessions"></nav>
@@ -112,8 +124,11 @@
             <section id="decision" hidden></section>
             <form id="compose">
               <div id="picture" hidden>
-                <canvas width="44" height="44" aria-hidden="true"></canvas>
+                <button type="button" id="pictureZoom" data-label="zoom">
+                  <canvas width="44" height="44" aria-hidden="true"></canvas>
+                </button>
                 <span data-t="pictureReady"></span>
+                <button type="button" id="pictureReplace" data-t="replacePicture"></button>
                 <button type="button" data-label="pictureRemove" data-icon="close" class="icon"></button>
               </div>
               <textarea id="prompt" rows="2" data-placeholder="message" autocomplete="off"></textarea>
@@ -202,6 +217,13 @@
         <button autofocus data-t="cancel" data-cancel data-dismiss></button>
         <button class="primary" data-t="autoEnable" data-confirm disabled></button>
       </div>
+    </dialog>
+    <dialog id="reader" aria-labelledby="readerTitle">
+      <div class="row">
+        <h2 id="readerTitle"></h2>
+        <button type="button" class="icon" data-icon="close" data-label="close" data-dismiss autofocus></button>
+      </div>
+      <div id="readerContent"></div>
     </dialog>
     <dialog id="files" aria-labelledby="filesTitle">
       <div class="row">

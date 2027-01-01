@@ -4063,5 +4063,51 @@
     "evidence": [
       "Red tests: tab attach timed out under BEGIN IMMEDIATE, loss of the in-memory buffer returned completed work to queued and a cancelled retry stayed eligible."
     ]
+  },
+  {
+    "id": "A-83",
+    "title": "Restore browser layouts without reclaiming control and bound session replay",
+    "description": "Find sessions by project or status, inspect full-screen output and limit large multi-pane replays.",
+    "phase": 1,
+    "priority": "P2",
+    "dependencies": [
+      "A-80"
+    ],
+    "status": "implemented",
+    "acceptance": [
+      "Opt into layout memory without retaining prompts, paths or grants",
+      "Restore server-confirmed panes read-only",
+      "Preserve ordered events while grouping only adjacent chat and output records",
+      "Expand long code, images, commands and patches without approving anything"
+    ],
+    "tests": [
+      "crates/server/src/rpc/subscribe.rs::replay_frames_preserve_the_next_record_and_do_not_wait_for_more"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu",
+      "node --test scripts/web-feed.mjs scripts/web-completion.mjs",
+      "node scripts/web-browser.cjs target/debug/healix"
+    ],
+    "files": [
+      "web/app.js",
+      "web/completion.js",
+      "web/feed.js",
+      "web/index.html",
+      "web/layout.js",
+      "web/layout.css",
+      "web/markdown.js",
+      "web/wire.js",
+      "crates/server/src/rpc/subscribe.rs",
+      "crates/server/src/rpc.rs",
+      "scripts/web-browser.cjs",
+      "scripts/web-feed.mjs"
+    ],
+    "limitations": [
+      "Reload restores only known sessions in the current directory response. Rendering times depend on device load and daemon scheduling."
+    ],
+    "evidence": [
+      "Before the change the browser could not select the project filter, the activity test lacked output timestamps and a 10,000-event replay produced no grouped frames."
+    ]
   }
 ]

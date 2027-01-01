@@ -29,6 +29,12 @@ export class Wire {
       try {
         const msg = JSON.parse(data);
         if (msg.method === "event") return receive(msg.params.event, msg.params.sub);
+        if (msg.method === "event.batch") {
+          const { events, sub } = msg.params;
+          if (!Array.isArray(events) || !events.length || events.length > 32) throw new Error();
+          for (const event of events) receive(event, sub);
+          return;
+        }
         const call = this.pending.get(msg.id);
         this.pending.delete(msg.id);
         if (call && msg.error) {

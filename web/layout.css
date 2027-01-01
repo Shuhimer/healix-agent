@@ -433,3 +433,84 @@
 @media (max-width: 760px) {
   [data-part="findBar"] button { min-width: 44px; }
 }
+
+.workspace-settings {
+  margin: 6px 0 0;
+  overflow: auto;
+  flex-shrink: 0;
+  max-height: 24dvh;
+}
+.workspace-settings label, .workspace-settings small {
+  display: block;
+  padding: 0 12px 8px;
+  font-size: 13px;
+  white-space: normal;
+}
+.workspace-settings input { accent-color: var(--accent); }
+.workspace-settings button { margin: 0 auto 8px; }
+.workspace-settings summary { padding-block: 7px; }
+#sessions { min-height: 120px; }
+#sidebar { overflow-y: auto; }
+.project-name, .no-sessions {
+  margin: 10px 6px;
+  font-size: 13px;
+  color: var(--sub);
+  overflow-wrap: anywhere;
+  unicode-bidi: plaintext;
+}
+.project-name {
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--line);
+}
+.favorite {
+  flex: none;
+  font-size: 19px;
+  padding-inline: 5px;
+  color: var(--sub);
+  border-color: transparent;
+}
+.favorite[aria-pressed="true"] { color: var(--green); }
+.code-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.long-code .code-actions { padding-inline: 8px; }
+.code-actions button, .expand-text {
+  min-height: 32px;
+  padding: 4px 8px;
+  color: var(--green);
+  font-size: 13px;
+}
+#reader {
+  width: 100dvw;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right))
+    max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+  border-radius: 0;
+}
+#reader[open] { display: flex; flex-direction: column; }
+#reader .row { justify-content: space-between; }
+#readerContent { overflow: auto; }
+#readerContent pre { max-height: none; white-space: pre; }
+#readerContent canvas { display: block; margin: auto; }
+[data-part="pictureZoom"] { padding: 0; overflow: hidden; }
+[data-part="picture"] span { white-space: normal; }
+.layout-panel [data-part="decision"] time { color: var(--sub); }
+@media (max-width: 760px) {
+  #sidebar { width: 100%; padding-bottom: env(safe-area-inset-bottom); }
+  #sidebar .brand { height: 56px; padding-top: env(safe-area-inset-top); }
+  #sidebar .favorite, .code-actions button, .expand-text, .workspace-settings summary,
+  .workspace-settings label { min-width: 44px; min-height: 44px; }
+  #sidebar #scope { min-height: 44px; font-size: 16px; }
+  #files {
+    width: 100dvw;
+    max-width: none;
+    max-height: 100dvh;
+    height: 100dvh;
+    border-radius: 0;
+    padding-top: max(16px,env(safe-area-inset-top));
+    padding-bottom: max(16px,env(safe-area-inset-bottom));
+  }
+  #files .row { position: sticky; top: -1px; background: var(--bg); }
+  .layout-bar { padding-top: env(safe-area-inset-top); }
+}

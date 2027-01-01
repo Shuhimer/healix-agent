@@ -173,6 +173,10 @@ async function measure(page, db, ...ids) {
     }
     requestAnimationFrame(tick);
   });
+  await page.evaluate(({ids, labels}) => {
+    window.batchFrames = 0;
+    window.delivered = new Map(ids.map((id,i) => [id, { label:labels[i], count:0, ordered:true }]));
+  }, {ids, labels});
   const insert = db.prepare(
     "INSERT INTO session_events(at,session_id,kind,payload) VALUES(?,?,'message.assistant',?)",
   );
@@ -211,6 +215,13 @@ async function measure(page, db, ...ids) {
     };
   });
   console.log({ chromium: page.context().browser().version(), total: ids.length * total, ...metrics });
+  const received = await page.evaluate(() => {
+    const rows = [...window.delivered.values()];
+    window.delivered = null;
+    return { frames: window.batchFrames, rows };
+  });
+  assert.ok(received.frames > 0, "An opted-in browser received the whole backlog one frame per event");
+  assert.ok(received.rows.every(r => r.count === total && r.ordered), "Missing, repeated or reordered event");
   assert.ok(metrics.visibleRows <= ids.length * 140);
   assert.ok(metrics.frames > 1 && metrics.largestFrameGapMs < 2000, "UI stopped rendering during replay");
 }
@@ -291,7 +302,17 @@ async function exercise() {
               event.stopImmediatePropagation();
               this.close();
             }
-            if (JSON.parse(data).params?.event?.kind === "message.delta") window.streamed++;
+            const message = JSON.parse(data);
+            if (message.params?.event?.kind === "message.delta") window.streamed++;
+            if (window.delivered && ["event.batch", "event"].includes(message.method)) {
+              if (message.method === "event.batch") window.batchFrames++;
+              for (const event of message.params.events || [message.params.event]) {
+                const row = window.delivered.get(event.session);
+                if (row && event.kind === "message.assistant" && event.payload.text?.startsWith(row.label)) {
+                  row.ordered &&= event.payload.text === row.label + (++row.count);
+                }
+              }
+            }
           });
         }
         send(data) {
@@ -744,6 +765,15 @@ async function exercise() {
     await page.setViewportSize({ width: 1340, height: 860 });
     console.log("Login, terminal control, bidirectional chat, streaming, IME, language and mobile layout passed.");
 
+    await page.locator("#scope").selectOption("projects");
+    await page.locator(".project-name").filter({hasText:"atlas"}).first().waitFor();
+    await session("index-refresh").locator("..").locator(".favorite").click();
+    await page.locator("#scope").selectOption("favorites");
+    assert.equal(await page.locator(".session").count(), 1);
+    await session("index-refresh").waitFor();
+    await page.locator("#scope").selectOption("recent");
+    assert.ok((await page.locator(".session").first().innerText()).includes("index-refresh"));
+    await page.locator("#scope").selectOption("all");
     // Images stay in the selected composer until a normal prompt is sent.
     const insertPicture = (drop, type, bytes = 0) => promptBox.evaluate((box, [drop, type, bytes]) => {
       const transfer = new DataTransfer();
@@ -763,7 +793,14 @@ async function exercise() {
     assert.ok(await preview.isHidden());
     await insertPicture(true, "image/png");
     await preview.waitFor();
-    await preview.locator("button").click();
+    const choose = page.waitForEvent("filechooser");
+    await page.locator("#pictureReplace").click();
+    const original = await preview.locator("canvas").evaluate(c => c.toDataURL());
+    await (await choose).setFiles({name:"second.png",mimeType:"image/png",buffer:Buffer.from(original.split(",")[1],"base64")});
+    await page.locator("#pictureZoom").click();
+    await page.locator("#reader canvas").waitFor();
+    await page.keyboard.press("Escape");
+    await preview.locator('[data-label="pictureRemove"]').click();
     await preview.waitFor({state:"hidden"});
     await insertPicture(false, "image/png");
     await preview.waitFor();
@@ -784,6 +821,11 @@ async function exercise() {
     const deny = page.locator("#deny");
     await send("edit once");
     await deny.waitFor();
+    await decision.locator("time").waitFor();
+    await decision.locator(".expand-text").first().click();
+    await page.locator("#reader pre").filter({hasText:"approved text"}).waitFor();
+    await page.keyboard.press("Escape");
+    assert.ok(await approve.isDisabled(), "Returning to an approval rearms the reading pause");
     // The inbox only takes the operator to the decision, including in a hidden tab.
     const decisionsBefore = await page.evaluate(() => window.decisions);
     await session("release-notes").click();
@@ -1064,6 +1106,12 @@ async function exercise() {
     assert.equal(await md.locator("a").count(), 1);
     assert.equal(await md.locator("a").getAttribute("href"), "https://example.org/doc");
     assert.ok((await md.locator("a").getAttribute("rel")).includes("noreferrer"));
+    await md.locator(".expand-text").click();
+    assert.equal(await page.locator("#reader pre").textContent(), 'let x = "<script>";');
+    await page.keyboard.press("Escape");
+    await arrive("message.assistant", { text: "```js\n" + "const x = 1;\n".repeat(250) + "```" });
+    await md.locator("details summary").click();
+    assert.equal(await md.locator("pre code").textContent(), "const x = 1;\n".repeat(250).trimEnd());
     console.log("Streaming Markdown, tables, code and hostile content passed.");
     await page.keyboard.press("Alt+g");
     const lookup = page.locator("#findChat");
@@ -1317,6 +1365,38 @@ async function exercise() {
     assert.ok(run("session", "list").some(s => s.id === series.id));
     assert.deepEqual(unexpected, []);
     assert.deepEqual(await stored(), [0, ["healix.key"]]);
+    // Layout memory is opt-in and restores only read-only attachments.
+    await layoutButton("right").click();
+    await layoutButton("pin").click();
+    await page.locator("#workspaceOptions").click();
+    await page.locator("#rememberTabs").check();
+    const layoutJSON = await page.evaluate(() => sessionStorage.getItem("healix.layout"));
+    assert.deepEqual(Object.keys(JSON.parse(layoutJSON)).sort(),
+      ["active", "favorites", "height", "ids", "mode", "pins", "server", "slots", "width"]);
+    assert.ok(layoutJSON && !/atlas|migration-plan|release-notes|Batch event|index-refresh/.test(layoutJSON));
+    await page.reload();
+    await until(async () => await visiblePanes.count() === 2, "restore split after reload");
+    await page.waitForFunction(() => window.connection.subscriptions.size === 3);
+    assert.equal(await layoutButton("pin").getAttribute("aria-pressed"), "true");
+    assert.ok(await promptBox.isDisabled());
+    assert.equal(await page.evaluate(() => window.submits + window.decisions), 0);
+    assert.deepEqual(unexpected, []);
+    const pinnedSession = await page.locator("#feed").evaluate(el => el.closest("main").dataset.session);
+    await session("slot-1").click();
+    await ready();
+    await send("workspace close test");
+    await page.waitForFunction(() => document.querySelector("#activity").textContent.includes("Completed"));
+    await promptBox.fill("draft in a completed session");
+    await page.locator("#workspaceOptions").click();
+    await page.locator("#closeDone").click();
+    await page.locator("#closeDone:enabled").waitFor();
+    assert.equal(await promptBox.inputValue(), "draft in a completed session");
+    await promptBox.fill("");
+    await page.locator("#closeDone").click();
+    await page.locator(".layout-tab").filter({hasText:"slot-1"}).waitFor({state:"detached"});
+    assert.ok(await page.locator('main[data-session="' + pinnedSession + '"]').count());
+    assert.ok(run("session", "list").some(s => s.name === "slot-1"));
+    console.log("Layout restoration, pin protection and closing clean finished tabs passed.");
     // Ended from the terminal: the tab forgets the key and asks for a new code.
     run("web", "revoke");
     await page.locator("#login").waitFor();

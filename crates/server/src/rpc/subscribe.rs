@@ -15,6 +15,47 @@ use tokio_util::sync::CancellationToken;
 /// Most that the events in the answer to `session.attach` may have.
 const ATTACH_EVENTS: usize = proto::MAX_FRAME / 2;
 
+// Group already available chat/output records only. Never hold a notification
+// to fill a frame or advance the cursor past a decision, a preview or a reply.
+const GROUP_BYTES: usize = 16 * 1024;
+const GROUP_EVENTS: usize = 32;
+fn grouped(
+    id: &str,
+    first: &proto::Event,
+    pending: &mut std::vec::IntoIter<proto::Event>,
+    after: &mut i64,
+) -> Option<String> {
+    let eligible = |e: &proto::Event| {
+        e.seq > 0
+            && e.session == first.session
+            && matches!(e.kind.as_str(), "message.user" | "message.assistant" | "tool.output")
+    };
+    if !eligible(first) || !pending.as_slice().first().is_some_and(eligible) {
+        return None;
+    }
+    let mut line = format!(r#"{{"jsonrpc":"2.0","method":"event.batch","params":{{"sub":{},"events":["#, json!(id));
+    line.push_str(&serde_json::to_string(first).ok()?);
+    let mut count = 1;
+    for e in pending.as_slice().iter().take(GROUP_EVENTS - 1) {
+        if !eligible(e) || line.len() >= GROUP_BYTES {
+            break;
+        }
+        let part = serde_json::to_string(e).ok()?;
+        if line.len() + 1 + part.len() + 3 > GROUP_BYTES {
+            break;
+        }
+        line.push(',');
+        line.push_str(&part);
+        count += 1;
+    }
+    if count == 1 {
+        return None;
+    }
+    line.push_str("]}}");
+    *after = pending.nth(count - 2)?.seq;
+    Some(line)
+}
+
 impl Server {
     pub(super) fn subscribe(self: &Arc<Self>, conn: &Arc<Conn>, p: &Value) -> Result<Value> {
         let id = p["sub"].as_str().filter(|s| !s.is_empty() && s.len() < 64).context("sub is required")?.to_string();
@@ -40,6 +81,7 @@ impl Server {
         let mut lost = hub.lost(&filter);
         let mut previews = hub.previews();
         previews.remote = p["batch_previews"] == true;
+        let groups = p["batch_events"] == true && !filter.session.is_empty();
         tokio::spawn(async move {
             let mut tip = hub.watch();
             loop {
@@ -74,7 +116,10 @@ impl Server {
                     if e.seq > 0 {
                         after = e.seq;
                     }
-                    let mut line = proto::notification(&id, &e);
+                    let mut line = groups
+                        .then(|| grouped(&id, &e, &mut pending, &mut after))
+                        .flatten()
+                        .unwrap_or_else(|| proto::notification(&id, &e));
                     if line.len() >= proto::MAX_FRAME {
                         // The client would lose the connection over it again and again.
                         let left_out = json!({"left_out": line.len()});
@@ -269,5 +314,52 @@ impl Server {
             ))?;
         }
         Ok((most, now["n"].as_u64().unwrap_or(0)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(seq: i64) -> proto::Event {
+        proto::Event {
+            seq,
+            session: "s".into(),
+            at: String::new(),
+            kind: "message.assistant".into(),
+            task: None,
+            payload: json!({"text":"한글 \n \""}),
+            v: 1,
+        }
+    }
+
+    #[test]
+    fn replay_frames_preserve_the_next_record_and_do_not_wait_for_more() {
+        let mut after = 1;
+        let mut pending = (2..=40).map(event).collect::<Vec<_>>().into_iter();
+        let id = "x\"\n";
+        let line = grouped(id, &event(1), &mut pending, &mut after).unwrap();
+        assert!(line.len() <= GROUP_BYTES && !line.contains('\n'));
+        let got: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(got["method"], "event.batch");
+        assert_eq!(got["params"]["sub"], id);
+        assert_eq!(got["params"]["events"], json!((1..=32).map(event).collect::<Vec<_>>()));
+        assert_eq!(after, 32);
+        assert_eq!(pending.next().unwrap().seq, 33);
+        let mut pending =
+            vec![event(34), proto::Event { kind: "approval.requested".into(), ..event(35) }, event(36)].into_iter();
+        grouped("s", &event(33), &mut pending, &mut after).unwrap();
+        assert_eq!(after, 34);
+        assert_eq!(pending.next().unwrap().kind, "approval.requested");
+        for second in [
+            event(0),
+            proto::Event { session: "other".into(), ..event(35) },
+            proto::Event { payload: json!({"text":"x".repeat(GROUP_BYTES)}), ..event(35) },
+        ] {
+            let mut pending = vec![second.clone()].into_iter();
+            assert_eq!(grouped("s", &event(34), &mut pending, &mut after), None);
+            assert_eq!(after, 34);
+            assert_eq!(pending.next(), Some(second));
+        }
     }
 }

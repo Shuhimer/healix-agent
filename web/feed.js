@@ -47,9 +47,9 @@ export function timeline({ t, budget, evict = () => {} }) {
         break;
       case "message.assistant":
         if (stream) {
+          if (stream.text !== p.text) stream.changed = true;
           stream.text = p.text;
           if (seq) stream.seq = seq;
-          stream.changed = true;
           stream = null;
         } else if (p.text) add({ kind: "assistant", text: p.text }, seq);
         break;
@@ -124,7 +124,7 @@ export function activity(session) {
     row.text = [row.taskText, (p.text || "").slice(-16384)].filter(Boolean).join("\n");
     return true;
   }
-  function agent(p, replay, snapshot = false) {
+  function agent(p, replay, snapshot = false, at) {
     if (!p?.id) return;
     const key = "a:" + (p.run_id || p.id);
     const state = p.state === "running" ? replay ? "unknown" : p.approval_id ? "waiting" : "running"
@@ -134,11 +134,14 @@ export function activity(session) {
       if (snapshot && p.preview?.id === p.id && p.preview.run_id === p.run_id) childOutput(p.preview);
       return;
     }
+    const start = p.started_at || prior?.start;
+    const duration = Date.parse(p.updated_at || at) - Date.parse(start);
+    const elapsed = p.state !== "running" && duration >= 0 ? duration : undefined;
     const taskText = (p.task || "").slice(0, 8192);
     const keep = p.state === "running" && active(prior) && prior.revision;
     put(key, { group: "agents", title: p.role, id: p.id, run: p.run_id, state, tool: p.tool, taskText,
       text: keep ? prior.text : [taskText, p.result].filter(Boolean).join("\n").slice(0, 8192),
-      revision: keep || 0, partial: !!keep && prior.partial, start: p.started_at });
+      revision: keep || 0, partial: !!keep && prior.partial, start, elapsed });
     if (!replay && p.preview?.id === p.id && p.preview.run_id === p.run_id) childOutput(p.preview);
   }
   function command(p, replay) {
@@ -146,7 +149,7 @@ export function activity(session) {
     const key = "c:" + p.attempt_id;
     const previous = map.get(key);
     if (previous?.moved || previous && ((!active(previous) && previous.state !== "unknown") || (previous.bytes || 0) > (p.bytes || 0))) return;
-    put(key, { group: "jobs", state: replay ? "unknown" : "running", title: p.summary || p.tool,
+    put(key, { group: "jobs", state: replay ? "unknown" : "running", title: p.summary || p.tool, lastOutput: previous?.lastOutput,
       id: p.call_id, attempt: p.attempt_id, task: p.task_id, start: p.started_at, bytes: p.bytes,
       movable: p.movable === true && p.instance_id, cancellable: p.cancellable, partial: p.partial, text: p.tail || "", operator: p.operator,
       pipes: p.offsets ? [{text:p.tail.slice(0,p.stdout_chars),end:p.offsets[0]},
@@ -181,6 +184,7 @@ export function activity(session) {
         if (p.end <= pipe.end) return false;
         row.partial ||= p.partial || pipe.end !== p.offset;
         pipe.end = p.end;
+        row.lastOutput = e.at;
         appendPipe(pipe, p.chunk || "");
         const [out, err] = row.pipes;
         const separator = out.text && err.text && !out.text.endsWith("\n") ? "\n" : "";
@@ -190,12 +194,12 @@ export function activity(session) {
     } else if (kind === "agent.output") {
       return !replay && childOutput(p);
     } else if (kind === "agent.updated") {
-      agent(p, replay);
+      agent(p, replay, false, e.at);
     } else if (kind.startsWith("thinking.")) {
       const key = "t:" + e.task;
       if (kind === "thinking.started" ||
           (kind === "thinking.completed" && !active(map.get(key)) && p.elapsed_ms == null)) {
-        put(key, { group: "thought", state: kind === "thinking.completed" ? "completed" : replay ? "unknown" : "running", task:e.task, text: "" });
+        put(key, { group: "thought", state: kind === "thinking.completed" ? "completed" : replay ? "unknown" : "running", task:e.task, text: "", start:kind === "thinking.started" ? e.at : undefined });
       } else {
         const row = map.get(key);
         if (!row) return false;
@@ -207,7 +211,7 @@ export function activity(session) {
     } else if (kind.startsWith("tool.") && kind !== "tool.output") {
       const key = "u:" + e.task + ":" + p.call_id;
       if (kind === "tool.started") {
-        put(key, { group: "tools", task:e.task, id:p.call_id, title: p.summary, tool: p.tool, state: replay ? "unknown" : "running" });
+        put(key, { group: "tools", task:e.task, id:p.call_id, title: p.summary, start:e.at, tool: p.tool, state: replay ? "unknown" : "running" });
       } else if (kind === "tool.failed" || kind === "tool.completed") {
         const group = p.diff ? "changes" : "tools";
         put(key, { group, task:e.task, id:p.call_id, tool: p.tool, title: map.get(key)?.title || p.tool, state: kind === "tool.completed" ? "completed" : "failed",

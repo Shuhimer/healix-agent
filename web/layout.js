@@ -84,7 +84,7 @@ export function layout(root, t, callbacks) {
       slots.reverse();
       draw();
     }),
-    equal: action(controls, "equal", equal),
+    equal: action(controls, "equal", () => { equal(); callbacks.remember(); }),
     single: action(controls, "single", () => {
       single();
       draw();
@@ -268,6 +268,7 @@ export function layout(root, t, callbacks) {
       entry.close.tabIndex = focused ? 0 : -1;
       if (focused && changed) entry.group.scrollIntoView({ block: "nearest", inline: "nearest" });
     }
+    callbacks.remember();
     if (visible.length !== shown.length || visible.some((id, i) => shown[i] !== id)) {
       shown = [...visible];
       callbacks.visibility();
@@ -290,6 +291,7 @@ export function layout(root, t, callbacks) {
       divider.setAttribute("aria-valuemin", String(Math.round((min / size) * 100)));
       divider.setAttribute("aria-valuemax", String(Math.round((1 - min / size) * 100)));
       divider.setAttribute("aria-valuenow", String(Math.round(fraction * 100)));
+      if (drag) callbacks.remember();
     }
     divider.onkeydown = (e) => {
       if (e.altKey || e.metaKey || e.ctrlKey || e.shiftKey || e.isComposing) return;
@@ -302,9 +304,10 @@ export function layout(root, t, callbacks) {
       else if (e.key === "Enter") resize(0.5);
       else if (typeof directions[e.key] === "number") resize(fraction + directions[e.key]);
       else return;
+      callbacks.remember();
       e.preventDefault();
     };
-    divider.ondblclick = () => resize(0.5);
+    divider.ondblclick = () => { resize(0.5); callbacks.remember(); };
     const coordinate = (e) => (across ? e.clientX : e.clientY);
     divider.onpointerdown = (e) => {
       if (e.button !== 0 || !e.isPrimary) return;
@@ -318,6 +321,7 @@ export function layout(root, t, callbacks) {
       drag = null;
     };
     return {
+      fraction: () => fraction,
       handle: divider,
       resize,
       show(visible) {
@@ -339,6 +343,22 @@ export function layout(root, t, callbacks) {
     update,
     show,
     visible: () => [...shown],
+    pinned: id => pins.has(id),
+    snapshot() {
+      return { active, slots, mode, pins: [...pins], width: columns.fraction(), height: rows.fraction() };
+    },
+    restore(saved, valid) {
+      for (const id of saved.pins) if (valid.has(id)) pins.add(id);
+      const ids = [...new Set(saved.slots.filter(id => valid.has(id)))].slice(0, 4);
+      if (ids.includes(active) && (ids.length === 2 && ["right","below"].includes(saved.mode)
+        || ids.length >= 3 && saved.mode === "grid")) {
+        slots = ids;
+        mode = saved.mode;
+        if (Number.isFinite(saved.width)) columns.resize(saved.width);
+        if (Number.isFinite(saved.height)) rows.resize(saved.height);
+      }
+      update(tabs, active);
+    },
     cancelSplit() {
       pending = "";
     },

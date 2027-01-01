@@ -219,3 +219,20 @@ test("a completion-only public summary has no invented interval or private fallb
   assert.equal(a.rows()[0].text,"second");
   assert.ok(!JSON.stringify(a.rows()).includes("hidden"));
 });
+
+test("live activity retains the latest accepted output time per attempt and ends agent timing", async () => {
+  const { activity } = await import("../web/feed.js");
+  const a = activity("s");
+  a.reset("host");
+  const task = { session_id:"s", host_id:"host", task_id:"t", call_id:"x", attempt_id:"one" };
+  const push = (kind, at, payload) => a.push({ kind, session:"s", at, payload });
+  const first = "2026-01-01T00:00:00Z", next = "2026-01-01T00:00:45Z";
+  push("command.started", first, task);
+  push("command.output", next, { ...task, offset:0, end:1, chunk:"A" });
+  push("command.output", first, { ...task, offset:0, end:1, chunk:"A" });
+  assert.equal(a.rows()[0].lastOutput, next);
+  const agent = { id:"a", run_id:"r", role:"test", state:"running", started_at:first };
+  push("agent.updated", first, agent);
+  push("agent.updated", next, { ...agent, state:"completed" });
+  assert.equal(a.rows().find(r => r.id === "a").elapsed, 45000);
+});
