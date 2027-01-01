@@ -104,6 +104,23 @@ impl Server {
         }
     }
 
+    // A momentarily busy reader is not evidence of a changed controller.
+    // None is allowed only before any decision statement. Release the
+    // empty transaction and all partial guards before yielding the writer.
+    fn guard_decision<T>(&self, mut enter: impl FnMut(&Connection) -> Result<Option<T>>) -> Result<T> {
+        use std::time::{Duration, Instant};
+        let end = Instant::now() + Duration::from_millis(200);
+        loop {
+            if let Some(value) = self.rt.db.tx(&mut enter)? {
+                return Ok(value);
+            }
+            if Instant::now() >= end {
+                bail!(Said::new("e.the_daemon_is_busy"));
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     pub(crate) fn decision_tx(
         &self,
         request: &Approval,
@@ -111,14 +128,14 @@ impl Server {
     ) -> Result<bool> {
         let a = &request.row;
         let session = a["session"].as_str().unwrap_or_default();
-        let (done, _guards) = self.rt.db.tx(|c| {
+        let mut decide = Some(decide);
+        let (done, _guards) = self.guard_decision(|c| {
             self.check_request(c, a)?;
-            let done = decide(c)?;
             // Never wait on a mutex while holding the writer. Keep the guards
             // through COMMIT just as for a refusal that interrupts the task.
             let stale = || Said::new("e.busy_task_changed");
             let connections = if let Some(no) = request.connection {
-                let connections = self.conns.try_lock().map_err(|_| stale())?;
+                let Ok(connections) = self.conns.try_lock() else { return Ok(None) };
                 if !connections.contains_key(&no) {
                     bail!(stale());
                 }
@@ -126,12 +143,12 @@ impl Server {
             } else {
                 None
             };
-            let leases = self.leases.try_lock().map_err(|_| stale())?;
+            let Ok(leases) = self.leases.try_lock() else { return Ok(None) };
             if leases.get(session).map(controller) != request.control {
                 bail!(stale());
             }
             let running = if active_attempt(a).is_some() {
-                let running = self.running.try_lock().map_err(|_| stale())?;
+                let Ok(running) = self.running.try_lock() else { return Ok(None) };
                 let r = running.get(session).ok_or_else(stale)?;
                 r.check_time();
                 if a["context"]["caller"]["task"] != r.task || r.cancel.is_cancelled() || r.lost.is_cancelled() {
@@ -141,7 +158,14 @@ impl Server {
             } else {
                 None
             };
-            Ok((done, (connections, leases, running)))
+            let done = decide.take().expect("a decision runs once")(c)?;
+            if let Some(r) = running.as_ref().and_then(|tasks| tasks.get(session)) {
+                r.check_time();
+                if r.cancel.is_cancelled() || r.lost.is_cancelled() || !self.owns_request(c, a)? {
+                    bail!(stale());
+                }
+            }
+            Ok(Some((done, (connections, leases, running))))
         })?;
         Ok(done)
     }
@@ -319,8 +343,11 @@ impl Server {
         };
         // A pending id can be reused for another turn. Check the current
         // binding in the same transaction that records the refusal.
-        let (running, connections, leases) = self.rt.db.tx(|c| {
+        let (running, connections, leases) = self.guard_decision(|c| {
             self.check_request(c, a)?;
+            let Ok(running) = self.running.try_lock() else { return Ok(None) };
+            let Ok(connections) = self.conns.try_lock() else { return Ok(None) };
+            let Ok(leases) = self.leases.try_lock() else { return Ok(None) };
             let changed = c.execute(
                 "UPDATE approvals SET context=json_set(context,'$.denial_reason',?1,'$.stop_task',?2)
                  WHERE id=?3 AND status='pending' AND json_extract(context,'$.caller.task')=?4
@@ -330,14 +357,7 @@ impl Server {
             if changed != 1 || !healix_storage::decide_in(c, id, "denied", &conn.user)? {
                 bail!(Said::new("e.this_request_is_no_longer_pending"));
             }
-            // Do not wait for a mutex while owning the database writer:
-            // recording a task's end takes those locks in the opposite order.
-            // Revalidate after all queries and retain the guards through
-            // commit and cancellation. A conflict rolls both writes back.
             let stale = || Said::new("e.busy_task_changed");
-            let running = self.running.try_lock().map_err(|_| stale())?;
-            let connections = self.conns.try_lock().map_err(|_| stale())?;
-            let leases = self.leases.try_lock().map_err(|_| stale())?;
             if connections.get(&conn.no).and_then(|c| c.attached.get(session)) != Some(&AttachMode::Interactive)
                 || !leases
                     .get(session)
@@ -346,7 +366,7 @@ impl Server {
             {
                 bail!(stale());
             }
-            Ok((running, connections, leases))
+            Ok(Some((running, connections, leases)))
         })?;
         if stop {
             running[session].interrupt(crate::tasks::Stop::Operator(conn.user.clone()));
@@ -436,4 +456,52 @@ fn active_attempt(a: &Value) -> Option<i64> {
     }
     // An old live request without a claim cannot belong to this dispatch.
     Some(context["attempt"].as_i64().unwrap_or(-1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn a_brief_lease_lookup_is_not_a_change_of_controller() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = healix_core::Paths::under(root.path());
+        paths.ensure().unwrap();
+        let db = healix_storage::Db::open(&paths.database()).unwrap();
+        let config = healix_core::Config::parse_toml(
+            "[model]\nprovider='mock'\nname='m'\n[providers.mock]\nkind='mock'\n",
+            &root.path().join("config"),
+        )
+        .unwrap();
+        let rt = healix_agent::Runtime::new(config, paths, db).unwrap();
+        let s = Server::start(rt, crate::Options { mode: crate::Mode::Standalone, safe_mode: false }).await.unwrap();
+        s.rt.db
+            .exec(
+                "INSERT INTO approvals(id,tool,args,risk,fingerprint,context,requested_at,expires_at)
+            VALUES('sample','write','{}','R3','original','{}','2020','9999')",
+                [],
+            )
+            .unwrap();
+        let a = s.bind_approval(json!({"id":"sample","session":"s","fingerprint":"original","context":{}}));
+        let other = s.clone();
+        let (held, ready) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let _guard = other.leases.lock().unwrap();
+            held.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(40));
+        });
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut calls = 0;
+        let result = s.decision_tx(&a, |c| {
+            calls += 1;
+            healix_storage::decide_in(c, "sample", "denied", "operator")
+        });
+        reader.join().unwrap();
+        assert!(result.unwrap());
+        assert_eq!(calls, 1);
+        assert_eq!(s.rt.db.approval_status("sample").unwrap(), "denied");
+        assert!(s.decision_tx(&a, |_| panic!("a completed decision must not be repeated")).is_err());
+        s.shutdown().await;
+    }
 }
