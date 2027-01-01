@@ -167,7 +167,7 @@ impl Db {
     }
 
     pub(crate) fn verify_transcripts(&self) -> Result<()> {
-        let c = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let c = self.reader()?;
         let mut stmt = c.prepare("SELECT session_id,body FROM messages WHERE body GLOB '@jsonl1/*'")?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
@@ -177,7 +177,7 @@ impl Db {
     }
 
     pub(crate) fn expand_transcripts(&self, rows: &mut [serde_json::Value]) -> Result<()> {
-        let c = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let c = self.reader()?;
         for row in rows {
             if let Some(stored) = row["body"].as_str().filter(|s| s.starts_with(PREFIX)) {
                 row["body"] = self
@@ -187,6 +187,16 @@ impl Db {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn pin_transcripts(&self) -> Result<Option<healix_platform::sys::FileLock>> {
+        if self.path == Path::new(":memory:") {
+            return Ok(None);
+        }
+        Ok(Some(
+            healix_platform::sys::FileLock::database(&self.path.with_file_name("transcript-cleanup.lock"), true)?
+                .context(healix_core::i18n::Said::new("e.the_daemon_is_busy"))?,
+        ))
     }
 
     // Delete only after the transaction retiring the references has committed.
@@ -201,7 +211,21 @@ impl Db {
         let dir = root(&self.path);
         loop {
             let mut warning = None;
-            let more = self.tx(|c| {
+            let more = self.transaction(crate::Class::Maintenance, |c| {
+                // A backup holds a shared pin from snapshot to materialization.
+                // Defer cleanup rather than waiting while holding the writer.
+                let _exclusive = if self.path == Path::new(":memory:") {
+                    None
+                } else {
+                    let Some(guard) = healix_platform::sys::FileLock::database(
+                        &self.path.with_file_name("transcript-cleanup.lock"),
+                        false,
+                    )?
+                    else {
+                        return Ok(false);
+                    };
+                    Some(guard)
+                };
                 let mut next =
                     c.prepare_cached("SELECT stream FROM transcript_cleanup WHERE stream>?1 ORDER BY stream LIMIT 1")?;
                 let Some(stream) = next.query_row([&cursor], |r| r.get::<_, String>(0)).optional()? else {
@@ -322,6 +346,23 @@ mod tests {
         let path = file(&db);
         db.retention(0, 0, 0)?;
         assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn backup_pin_defers_cleanup_until_external_messages_are_copied() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = open(dir.path());
+        append(&db)?;
+        let retired = file(&db);
+        let other = Db::open(db.path())?;
+        let pin = db.pin_transcripts()?;
+        other.retention(0, 0, 0)?;
+        assert!(retired.exists());
+        assert_eq!(other.count("SELECT count(*) FROM transcript_cleanup", [])?, 1);
+        drop(pin);
+        other.clean_transcripts()?;
+        assert!(!retired.exists());
         Ok(())
     }
 

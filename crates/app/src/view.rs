@@ -785,13 +785,14 @@ pub fn versions(lang: Lang, remote: bool, own: &str, daemon: &str) -> String {
 }
 
 pub(crate) fn writer_status(lang: Lang, storage: &Value) -> String {
-    lang.tf(
+    let count = |k: &str| storage[k].as_u64().map_or_else(|| "-".to_string(), |n| n.to_string());
+    let mut status = lang.tf(
         "said.writer_status",
         &[
-            ("pending", &cell(&storage["pending"])),
-            ("outcomes", &cell(&storage["pending_outcomes"])),
-            ("age", &cell(&storage["oldest_pending_ms"])),
-            ("recovery", &cell(&storage["recovery_required"])),
+            ("pending", &count("pending")),
+            ("outcomes", &count("pending_outcomes")),
+            ("age", &count("oldest_pending_ms")),
+            ("recovery", &count("recovery_required")),
             (
                 "pressure",
                 &lang.t(match storage["pressure"].as_str() {
@@ -802,10 +803,28 @@ pub(crate) fn writer_status(lang: Lang, storage: &Value) -> String {
                     _ => "said.disk_unknown",
                 }),
             ),
-            ("busy", &cell(&storage["busy"])),
-            ("wait", &cell(&storage["max_write_wait_us"])),
+            ("busy", &count("busy")),
+            ("wait", &count("max_write_wait_us")),
         ],
-    )
+    );
+    if storage["waiting_writes"].is_u64() {
+        status.push_str(" · ");
+        status.push_str(&lang.tf(
+            "said.writer_pressure",
+            &[
+                ("waitingWrites", &count("waiting_writes")),
+                ("longestWrite", &count("oldest_write_wait_ms")),
+                ("activeWrite", &count("active_write_ms")),
+                ("writeFailures", &count("write_failure_ms")),
+                ("lastWrite", &count("last_write_ms")),
+                ("walBytes", &count("wal_bytes")),
+                ("walProgress", &count("checkpointed_frames")),
+                ("walFrames", &count("wal_frames")),
+                ("walAge", &count("wal_sample_ms")),
+            ],
+        ));
+    }
+    status
 }
 
 pub fn daemon(v: &Value, remote: bool) -> String {
@@ -939,6 +958,19 @@ pub fn usage(v: &Value, lang: Lang) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn writer_pressure_includes_only_numeric_observations() {
+        for lang in [Lang::En, Lang::Ko] {
+            let status = writer_status(
+                lang,
+                &json!({"waiting_writes":2,"active_write_ms":423,
+            "last_write_ms":"private","pending":"private","checkpointed_frames":5,"wal_frames":99}),
+            );
+            assert!(status.contains("423") && status.contains("5/99") && !status.contains("private"), "{status}");
+            assert!(!writer_status(lang, &json!({})).contains("WAL"));
+        }
+    }
 
     #[test]
     fn progress_uses_observed_counts_and_cost_only() {

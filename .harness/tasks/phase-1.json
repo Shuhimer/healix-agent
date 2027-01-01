@@ -4188,5 +4188,58 @@
       "Before the change the browser could not select the project filter, the activity test lacked output timestamps and a 10,000-event replay produced no grouped frames.",
       "Linux Chromium 156 with a local daemon and mock model covered read-only restoration, 50 reconnects, mobile review and ordered grouped delivery. A focused replay took 1296, 1095 and 1157 ms for 10k, 20k and 40k events. Maximum frame gaps were 67, 17 and 67 ms respectively. A full run under load saw a 117 ms maximum gap for 40k."
     ]
+  },
+  {
+    "id": "A-85",
+    "title": "Reserve writer capacity and invalidate stale approval prompts",
+    "description": "Schedule direct and queued storage work together, keep backup off the writer, and recheck live consent after waiting.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-80",
+      "A-81"
+    ],
+    "status": "implemented",
+    "acceptance": [
+      "Keep capacity for lease renewal and saving outcomes under maintenance saturation",
+      "Keep queued writes observable without querying the database from status",
+      "Back up committed rows during a live transaction and defer deletion of referenced files",
+      "Do not accept an answer for a superseded task attempt or session lease"
+    ],
+    "tests": [
+      "crates/storage/src/writers.rs::weighted_rotation_serves_all_classes_and_age_overrides_it",
+      "crates/storage/tests/contention.rs::a_full_maintenance_queue_still_admits_a_lease_and_a_receipt",
+      "crates/storage/tests/contention.rs::backup_copies_committed_rows_while_a_writer_is_open",
+      "crates/storage/tests/contention.rs::status_distinguishes_current_writer_pressure_from_past_contention",
+      "crates/storage/tests/contention.rs::wal_sample_is_available_without_a_checkpoint_or_a_writer",
+      "crates/storage/src/hybrid.rs::backup_pin_defers_cleanup_until_external_messages_are_copied",
+      "crates/server/tests/grants.rs::an_answer_cannot_cross_an_attempt_or_a_session_lease",
+      "crates/app/src/view.rs::writer_pressure_includes_only_numeric_observations"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu",
+      "node scripts/web-browser.cjs target/debug/healix"
+    ],
+    "files": [
+      "crates/storage/src/writers.rs",
+      "crates/storage/src/access.rs",
+      "crates/storage/src/hybrid.rs",
+      "crates/storage/src/lib.rs",
+      "crates/server/src/tasks.rs",
+      "crates/server/src/rpc/control.rs",
+      "crates/server/src/grants.rs",
+      "crates/app/src/view.rs",
+      "web/app.js",
+      "scripts/web-browser.cjs",
+      "docs/adr/0110-writer-priority.md"
+    ],
+    "limitations": [
+      "Other database handles and processes still contend through SQLite. A current writer cannot be preempted. Old programs do not honor backup pins."
+    ],
+    "evidence": [
+      "Before the change a backup timed out behind an open writer, current failure age was unavailable, and replacing a live lease owner could still allow a remembered approval.",
+      "On Linux, a temporary WAL database returned a backup containing only the committed value while a write remained open. Both queue saturation tests passed in 100 consecutive runs."
+    ]
   }
 ]

@@ -1600,3 +1600,31 @@ async fn explicit_denial_binds_the_task_and_never_grants() {
         assert!(c.grants().await.is_empty());
     }
 }
+
+#[tokio::test]
+async fn an_answer_cannot_cross_an_attempt_or_a_session_lease() {
+    let c = Case::new(script(&[says("go", &[call("write", json!({"path":"a.txt","content":"a"}))])])).await;
+    let task = c.typed("go").await;
+    until(&c.l, &task, &["waiting_for_approval"]).await;
+    let a = c.pending().await[0].clone();
+    assert_eq!(a["context"]["rememberable"], true);
+    let db = &c.s.rt.db;
+    let mut yes = json!({"id":a["id"], "fingerprint":a["fingerprint"], "decision":"approve"});
+    db.exec("UPDATE agent_tasks SET attempt=attempt+1 WHERE id=?1", [&task]).unwrap();
+    assert!(c.l.act("approval.resolve", yes.clone()).await.is_err());
+    db.exec("UPDATE agent_tasks SET attempt=attempt-1 WHERE id=?1", [&task]).unwrap();
+    let key = format!("session:{}", c.sid);
+    assert_eq!(db.exec("UPDATE locks SET owner='another' WHERE resource=?1", [&key]).unwrap(), 1);
+    yes["remember"] = json!(true);
+    assert!(c.l.act("approval.resolve", yes.clone()).await.is_err());
+    yes["grant"] = json!({"until":"withdrawn"});
+    assert!(c.l.act("approval.resolve", yes).await.is_err());
+    assert_eq!(c.states("pending"), 1);
+    assert!(c.pending().await.is_empty(), "lost ownership makes a request unavailable before recovery");
+    let shown = get(&c.l, "approval.get", json!({"id":a["id"]})).await;
+    assert_eq!(shown["lease_lost"], true);
+    assert_eq!(db.count("SELECT count(*) FROM approvals WHERE remember=1", []).unwrap(), 0);
+    assert!(c.grants().await.is_empty());
+    assert!(!c.there("a.txt"));
+    c.s.shutdown().await;
+}

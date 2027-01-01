@@ -85,6 +85,15 @@ permissions, and concurrent maintenance. Restore writes before restarting
 whenever possible. Never delete .uncommitted-* files to force a retry.
 See [ADR 105](../adr/0105-pending-outcomes.md).
 
+Compare `waiting_writes` and `oldest_write_wait_ms` with `active_write_ms`.
+An increasing active age may include waiting on an external writer. Doctor
+warns at ten seconds of active or queued time. Compare consecutive samples
+before diagnosing a stall. `write_failure_ms` can remain set while idle.
+A later saved change clears it. Compare `checkpointed_frames` with
+`wal_frames` and check `wal_sample_ms` before drawing conclusions. WAL
+space may be reused after checkpointing. Never remove WAL, SHM or lock
+files to clear contention. See [ADR 110](../adr/0110-writer-priority.md).
+
 The daemon watches its own loop, memory and database. Above
 `daemon.memory_soft_mb` it starts no investigations; above `memory_hard_mb` it
 ends in order and the service manager starts it again. A stall is noticed by

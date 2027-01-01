@@ -69,11 +69,29 @@ pub async fn check_for(app: &App, online: bool, purpose: Option<&str>) -> Value 
             && let Some(n) = info["storage"]["pending_outcomes"].as_u64()
         {
             let healthy = n == 0
+                && !["active_write_ms", "oldest_write_wait_ms"]
+                    .iter()
+                    .any(|key| info["storage"][*key].as_u64().is_some_and(|ms| ms >= 10_000))
                 && info["storage"]["recovery_required"].as_u64().unwrap_or_default() == 0
                 && !matches!(info["storage"]["pressure"].as_str(), Some("critical" | "conserve" | "warn"));
             let status = if healthy { "ok" } else { "warn" };
             let row = r.row("storage", "writer", status, view::writer_status(lang, &info["storage"]));
             row["pending_outcomes"] = json!(n);
+            for key in [
+                "waiting_writes",
+                "oldest_write_wait_ms",
+                "active_write_ms",
+                "last_write_ms",
+                "write_failure_ms",
+                "wal_bytes",
+                "wal_frames",
+                "checkpointed_frames",
+                "wal_sample_ms",
+            ] {
+                if let Some(n) = info["storage"][key].as_u64() {
+                    row[key] = json!(n);
+                }
+            }
             for key in ["oldest_pending_ms", "recovery_required", "pressure"] {
                 row[key] = info["storage"][key].clone();
             }

@@ -1,20 +1,22 @@
 //! Bounded admission for work submitted by asynchronous callers. A worker
 //! owns no permanent Db clone, so dropping the last handle closes the queue.
-use crate::{Db, Said};
+use crate::{
+    Db, Said,
+    writers::{Class, Gate},
+};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-
-type Job = Box<dyn FnOnce() + Send>;
 
 #[derive(Default)]
 pub(super) struct Access {
     pub readers: Vec<Mutex<Connection>>,
     next: AtomicUsize,
-    queue: OnceLock<mpsc::SyncSender<Job>>,
-    slots: OnceLock<Arc<tokio::sync::Semaphore>>,
+    pub backup: Option<Mutex<Connection>>,
+    gate: Arc<Gate>,
+    wal: Mutex<Option<(u64, u32, u32, Instant)>>,
     rejected: AtomicU64,
     read_wait: AtomicU64,
     write_wait: AtomicU64,
@@ -30,7 +32,7 @@ fn record(counter: &AtomicU64, since: Instant) {
 impl Access {
     pub fn open(path: &std::path::Path) -> Result<Self> {
         let mut access = Self::default();
-        for _ in 0..3 {
+        for _ in 0..4 {
             let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
             c.busy_timeout(Duration::from_millis(250))?;
             // Open the WAL and its shared memory while the original directory
@@ -38,6 +40,7 @@ impl Access {
             c.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))?;
             access.readers.push(Mutex::new(c));
         }
+        access.backup = access.readers.pop();
         Ok(access)
     }
 
@@ -94,12 +97,47 @@ impl Db {
         c
     }
 
+    pub(super) fn write<T>(&self, class: Class, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+        crate::blocking_write(|| {
+            let start = Instant::now();
+            let permit = self.access.gate.enter(class, Duration::from_secs(10));
+            record(&self.access.write_wait, start);
+            let _permit = permit.ok_or_else(|| {
+                self.access.rejected.fetch_add(1, Relaxed);
+                Said::new("e.the_daemon_is_busy")
+            })?;
+            let mut conn = self.writer();
+            let before = conn.total_changes();
+            let result = f(&mut conn);
+            self.access.gate.outcome(&result, conn.total_changes() != before);
+            result
+        })
+    }
+
+    /// Maintenance samples the WAL on a read connection. NOOP in the
+    /// bundled SQLite reports frame counts without doing a checkpoint.
+    pub fn sample_wal(&self) {
+        let Some(m) = self.access.readers.first() else { return };
+        let Ok(c) = m.try_lock() else { return };
+        let Ok((0, frames, checkpointed)) = c.query_row("PRAGMA wal_checkpoint(NOOP)", [], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, u32>(1)?, r.get::<_, u32>(2)?))
+        }) else {
+            return;
+        };
+        drop(c);
+        if let Ok(meta) = std::fs::metadata(crate::beside(&self.path, "-wal")) {
+            *self.access.wal.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((meta.len(), frames, checkpointed, Instant::now()));
+        }
+    }
+
     /// Best-effort metadata only. Give short writes a chance to finish, but
     /// do not queue a presence update behind a stalled task or an external
     /// writer. The closure is invoked at most once, inside a transaction.
     pub fn write_if_idle<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<Option<T>> {
         crate::blocking_write(|| {
             let start = Instant::now();
+            let Some(_permit) = self.access.gate.enter(Class::User, Duration::from_millis(20)) else { return Ok(None) };
             let conn = loop {
                 match self.conn.try_lock() {
                     Ok(c) => break c,
@@ -125,13 +163,19 @@ impl Db {
                         Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
                     ) =>
                 {
+                    self.access.gate.failed();
                     return Ok(None);
                 }
                 other => other?,
             };
-            let value = f(&tx)?;
-            tx.commit()?;
-            Ok(Some(value))
+            let before = conn.total_changes();
+            let result = (|| {
+                let value = f(&tx)?;
+                tx.commit()?;
+                Ok(Some(value))
+            })();
+            self.access.gate.outcome(&result, conn.total_changes() != before);
+            result
         })
     }
 
@@ -155,54 +199,46 @@ impl Db {
         self.enqueue(f, true).await
     }
 
-    const MAX: usize = 64;
-
     async fn enqueue<T: Send + 'static>(
         &self,
         f: impl FnOnce(&Db) -> Result<T> + Send + 'static,
         wait: bool,
     ) -> Result<T> {
         let start = Instant::now();
-        let slots = self.access.slots.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(Self::MAX))).clone();
-        let slot = if wait {
-            slots.acquire_owned().await?
-        } else {
-            slots.try_acquire_owned().map_err(|_| {
-                self.access.rejected.fetch_add(1, Relaxed);
-                Said::new("e.the_daemon_is_busy")
-            })?
-        };
-        if self.access.queue.get().is_none() {
-            let (tx, rx) = mpsc::sync_channel::<Job>(Self::MAX);
-            std::thread::Builder::new().name("healix-storage".into()).spawn(move || {
-                for job in rx {
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
-                }
-            })?;
-            let _ = self.access.queue.set(tx);
-        }
-        let queue = self.access.queue.get().context("storage queue")?;
         let db = self.clone();
         let (send, recv) = tokio::sync::oneshot::channel();
-        queue
-            .try_send(Box::new(move || {
-                record(&db.access.queue_wait, start);
-                let result = f(&db);
-                drop(slot);
-                let _ = send.send(result);
-            }))
-            .map_err(|_| Said::new("e.the_daemon_is_busy"))?;
+        self.access
+            .gate
+            .enqueue(
+                Box::new(move || {
+                    record(&db.access.queue_wait, start);
+                    let result = f(&db);
+                    Box::new(move || {
+                        let _ = send.send(result);
+                    })
+                }),
+                wait,
+            )
+            .await
+            .inspect_err(|_| {
+                self.access.rejected.fetch_add(1, Relaxed);
+            })?;
         recv.await.context("storage worker stopped")?
     }
 
     /// Process-local counters. Does not acquire any connection or read data.
     pub fn storage_stats(&self) -> serde_json::Value {
         let a = &self.access;
-        serde_json::json!({
-            "readers": a.readers.len(), "pending": a.slots.get().map_or(0, |s|Self::MAX-s.available_permits()),
+        let wal = *a.wal.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stats = serde_json::json!({
+            "readers": a.readers.len(),
+            "wal_bytes":wal.map(|s|s.0), "wal_frames":wal.map(|s|s.1),
+            "checkpointed_frames":wal.map(|s|s.2),"wal_sample_ms":wal.map(|s|s.3.elapsed().as_millis() as u64),
             "rejected": a.rejected.load(Relaxed), "busy": a.busy.load(Relaxed),
             "max_read_wait_us": a.read_wait.load(Relaxed), "max_write_wait_us": a.write_wait.load(Relaxed),
             "max_queue_wait_us": a.queue_wait.load(Relaxed), "max_transaction_us": a.longest_transaction.load(Relaxed)
-        })
+        });
+        stats.as_object_mut().unwrap().append(a.gate.stats().as_object_mut().unwrap());
+        stats
     }
 }

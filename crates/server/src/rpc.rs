@@ -1,6 +1,6 @@
 //! The protocol: connections, authorization, exactly-once changes, methods.
 pub(crate) mod auto;
-mod control;
+pub(crate) mod control;
 mod subscribe;
 use crate::server::{AttachMode, ConnInfo, CreateSession, Gates, Lease, Mode, Server, lock, name_of};
 use crate::tasks::Submit;
@@ -644,6 +644,8 @@ impl Server {
                 Ok(())
             })
         };
+        // Pin the request before waiting for the durable journal marker.
+        let approval = (method == "approval.resolve").then(|| self.awaiting_approval(conn, p)).transpose()?;
         if !repeatable(method)
             && let Err(e) = store(json!({"started": self.instance_id}), None).await
         {
@@ -653,7 +655,11 @@ impl Server {
                 return Err(e.into());
             }
         }
-        let r = self.call(conn, method, p).await.map_err(RpcError::from);
+        let r = match approval {
+            Some(request) => self.resolve_approval(conn, p, request),
+            None => self.call(conn, method, p).await,
+        }
+        .map_err(RpcError::from);
         let stored = match &r {
             Ok(v) => json!({"result": v}),
             Err(e) => json!({"error": e}),
@@ -1267,7 +1273,6 @@ impl Server {
 
             "approval.list" => json!(self.approvals(p["all"] != true)?),
             "approval.get" => self.approval(s("id"))?,
-            "approval.resolve" => self.resolve_approval(conn, p)?,
             "grant.list" => {
                 let i = if s("session").is_empty() { None } else { Some(session()?) };
                 self.grant_list(i.as_ref(), p["all"] == true)?

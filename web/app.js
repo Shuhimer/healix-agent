@@ -1719,7 +1719,8 @@ function pane(sid, summary, watch = false) {
       drawChoice();
       sync();
     }
-    if (e.kind === "approval.resolved") {
+    if (e.kind === "approval.resolved" || e.kind === "approval.invalidated") {
+      if (e.kind === "approval.invalidated") notice(t("approvalLost"));
       waiting = waiting.filter((x) => x.id !== p.id);
       drawChoice();
       sync();
@@ -2196,6 +2197,15 @@ function metrics() {
     pending: number(stats?.pending_outcomes),
     age: number(stats?.oldest_pending_ms),
     needed: number(stats?.recovery_required),
+    waitingWrites: number(stats?.waiting_writes),
+    longestWrite: number(stats?.oldest_write_wait_ms),
+    activeWrite: number(stats?.active_write_ms),
+    writeFailures: number(stats?.write_failure_ms),
+    lastWrite: number(stats?.last_write_ms),
+    walBytes: number(stats?.wal_bytes),
+    walProgress: number(stats?.checkpointed_frames),
+    walFrames: number(stats?.wal_frames),
+    walAge: number(stats?.wal_sample_ms),
   };
 }
 function health() {
@@ -2227,6 +2237,15 @@ function health() {
     [t("pendingResults"), m.pending],
     [t("oldestPending"), m.age === undefined ? undefined : second(m.age)],
     [t("recoveryRequired"), m.needed],
+    [t("waitingWrites"), m.waitingWrites],
+    [t("longestWrite"), m.longestWrite],
+    [t("activeWrite"), m.activeWrite],
+    [t("writeFailures"), m.writeFailures],
+    [t("lastWrite"), m.lastWrite],
+    [t("walBytes"), m.walBytes],
+    [t("walProgress"), m.walProgress],
+    [t("walFrames"), m.walFrames],
+    [t("walAge"), m.walAge],
   ];
   $("healthStats").replaceChildren(...items.flatMap(([name, value]) =>
     [node("dt", "", name), node("dd", "", value ?? t("notReported"))]));
