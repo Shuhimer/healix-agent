@@ -66,6 +66,15 @@ sure waits for `"healthy": true`. The
 daemon reads it for that at most every six hours, beside its other work, and says
 in `database_checked_at` of `daemon.health` when. `healix data check` looks now.
 
+Inspect `healix --json daemon status` under `storage`. The current queue
+occupancy (`pending`) and buffered task outcomes (`pending_outcomes`)
+are gauges. Busy errors and peak writer mutex wait in microseconds are
+process-lifetime observations. A high peak alone does not mean an ongoing
+outage. A rising count of unsaved outcomes warrants checking disk space,
+permissions, and concurrent maintenance. Restore writes before restarting
+whenever possible. Never delete .uncommitted-* files to force a retry.
+See [ADR 105](../adr/0105-pending-outcomes.md).
+
 The daemon watches its own loop, memory and database. Above
 `daemon.memory_soft_mb` it starts no investigations; above `memory_hard_mb` it
 ends in order and the service manager starts it again. A stall is noticed by

@@ -1621,6 +1621,7 @@
 "said.in" = "in {time}"
 "said.ago" = "{time} ago"
 "said.with_agents" = "{session} + agents"
+"said.writer_status" = "Storage · queued {pending} · unsaved outcomes {outcomes} · busy errors {busy} · peak writer wait {wait} µs"
 "said.resources" = "CPU {cpu}%  memory {memory}%  disk {disk}%  own memory {own} MB"
 "grant.loads_note" = "* reads files of its own, which are not compared; not until withdrawn"
 "grant.list_title" = "Needs approval · list {id}"

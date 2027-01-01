@@ -27,6 +27,12 @@ fn a_probe_asks_only_whether_the_daemon_lives() {
     assert!(e.run(&["daemon", "start"]).status.success());
     let v = e.json(&["daemon", "status"]);
     assert_eq!((&v["running"], &v["healthy"]), (&json!(true), &json!(true)), "{v}");
+    let report: serde_json::Value = serde_json::from_slice(&e.run(&["--json", "doctor"]).stdout).unwrap();
+    assert!(
+        report["checks"].as_array().unwrap().iter().any(|row| row["check"] == "writer" && row["pending_outcomes"] == 0)
+    );
+    assert_eq!(v["storage"]["pending_outcomes"], 0);
+    assert!(v["storage"]["max_write_wait_us"].is_u64());
     let v = e.json(&["daemon", "status", "--alive"]);
     assert_eq!((&v["running"], v["pid"].is_u64()), (&json!(true), true), "{v}");
     assert!(v["healthy"].is_null() && v["resources"].is_null(), "nothing else was looked at: {v}");
