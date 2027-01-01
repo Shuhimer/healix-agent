@@ -887,6 +887,23 @@ impl Server {
             if !reserved.claim()? {
                 continue;
             }
+            // The process may have lost an in-memory cancellation of a retry.
+            // Check only after acquiring the session and guard against a newer attempt.
+            let attempt = t["attempt"].as_i64().unwrap_or_default();
+            if attempt > 0 && self.uncertain_path(id, attempt).try_exists().unwrap_or(true) {
+                let n = self.rt.db.exec(
+                    &format!(
+                        "UPDATE agent_tasks SET state='interrupted', recovery='requires_verification',
+                               finished_at=?3, updated_at=?3 WHERE id=?1 AND attempt=?2 AND state IN ({WAITING})"
+                    ),
+                    params![id, attempt, now()],
+                )?;
+                if n != 0 {
+                    self.clear_uncertain(id, attempt);
+                    self.announce(id, "interrupted")?;
+                }
+                continue;
+            }
             if healix_agent::undo::unfinished(&self.rt.db, session)?.is_some() {
                 // The task waits until the files are what they were.
                 drop(reserved);
@@ -1247,6 +1264,30 @@ impl Server {
         end
     }
 
+    // A marker can only inhibit automatic resumption. Never accept a result,
+    // permission, path or instruction from a file. A new attempt has a new key.
+    fn uncertain_path(&self, id: &str, attempt: i64) -> std::path::PathBuf {
+        let key = healix_core::sha256_hex(format!("{id}:{attempt}"));
+        self.rt.db.path().with_file_name(format!(".uncommitted-{key}"))
+    }
+
+    fn note_uncertain(&self, end: &End) {
+        let p = self.uncertain_path(&end.task, end.attempt);
+        if let Err(e) = std::fs::File::create_new(p).and_then(|file| file.sync_all())
+            && e.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            tracing::error!(task = %end.task, "cannot mark a pending task outcome: {e}");
+        }
+    }
+
+    fn clear_uncertain(&self, id: &str, attempt: i64) {
+        if let Err(e) = std::fs::remove_file(self.uncertain_path(id, attempt))
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(task = %id, "cannot remove task outcome marker: {e}");
+        }
+    }
+
     /// Store how a task ended, and announce it. After an error it can be
     /// called again: an outcome that is recorded, this one or another, stays.
     fn record(&self, end: &mut End, active: bool) -> Result<()> {
@@ -1288,7 +1329,10 @@ impl Server {
             )?))?;
             end.recorded = true;
             end.used = [0; 3];
-            lock(&self.ends).remove(id);
+            let buffered = lock(&self.ends).remove(id);
+            if n != 0 && buffered.is_some() {
+                self.clear_uncertain(id, end.attempt);
+            }
             if n == 0 {
                 // A late result must not change the session of a newer attempt.
                 return Ok(());
@@ -1315,6 +1359,9 @@ impl Server {
     /// told at once, and until it is stored this process answers with it.
     fn tell_end(&self, end: &End, t: &Value) {
         if !end.recorded {
+            if finished(end.state) {
+                self.note_uncertain(end);
+            }
             lock(&self.ends).insert(end.task.clone(), end.clone());
         }
         let t = self.task(&end.task).unwrap_or_else(|_| self.task_json(&end.on(t)));
@@ -1443,7 +1490,9 @@ impl Server {
                 }
                 Ok(())
             };
-            if open > 0 {
+            let attempt = t["attempt"].as_i64().unwrap_or_default();
+            let uncertain = self.uncertain_path(id, attempt).try_exists().unwrap_or(true);
+            if open > 0 || uncertain {
                 require_check()?;
             }
             let repaired = self.rt.sessions.repair_guarded(sid, require_check)?;
@@ -1465,6 +1514,9 @@ impl Server {
             };
             self.recovery(id, class, crashed)?;
             self.mark(id, state, why)?;
+            if uncertain {
+                self.clear_uncertain(id, attempt);
+            }
             self.rt.sessions.set_state(sid, if state == "queued" { "recovering" } else { "idle" })?;
             self.changed(sid, "session.recovered")?;
             self.rt.db.audit("system", "task.recovered", id, &json!({"class": class, "answered_calls": repaired}))?;
@@ -1752,10 +1804,12 @@ mod tests {
         // Trying was given up, and the session let go.
         let one = submit("one");
         s.tell_end(&end(&one), &Value::Null);
+        assert!(std::fs::read(s.uncertain_path(&one, 1)).unwrap().is_empty());
         assert_eq!((state(&one), s.task(&one).unwrap()["state"].clone()), (json!("running"), json!("completed")));
         assert!(s.tasks(&ses, "active", 9).unwrap().is_empty());
         s.recover(None).unwrap();
         assert_eq!(state(&one), "completed");
+        assert!(!s.uncertain_path(&one, 1).exists());
         assert!(lock(&s.ends).is_empty());
         // Another task may run in the session by now, or a person paused it.
         let is = |state: &str| assert_eq!(s.rt.sessions.get(&ses).unwrap().state, state);
@@ -1795,6 +1849,14 @@ mod tests {
         assert_eq!(state(&again), "retrying", "not started");
         s.recover(None).unwrap();
         assert_eq!(state(&again), "cancelled");
+        // A buffered cancellation can also outlive the process.
+        let cancelled = submit("pending cancellation");
+        s.rt.sessions.set_state(&ses, "idle").unwrap();
+        s.rt.db.exec("UPDATE agent_tasks SET state='retrying', not_before=NULL WHERE id=?1", [&cancelled]).unwrap();
+        s.tell_end(&End { state: "cancelled", cancelled: true, ..end(&cancelled) }, &Value::Null);
+        lock(&s.ends).clear();
+        s.dispatch().await.unwrap();
+        assert_eq!(state(&cancelled), "interrupted");
         // What is recorded stays, whatever comes later.
         let two = submit("two");
         s.rt.db.exec("UPDATE agent_tasks SET state='cancelled' WHERE id=?1", [&two]).unwrap();
@@ -1814,6 +1876,16 @@ mod tests {
         assert_eq!(state(&stale), "running", "a running task needs a lease");
         s.record(&mut End { attempt: 2, ..end(&stale) }, false).unwrap();
         assert_eq!(state(&stale), "completed");
+        // A failed final write followed by process loss must not run the work again.
+        let lost = submit("lost outcome");
+        s.tell_end(&end(&lost), &Value::Null);
+        lock(&s.ends).clear();
+        s.recover(None).unwrap();
+        assert_eq!(state(&lost), "interrupted");
+        assert_eq!(s.task(&lost).unwrap()["recovery"], "requires_verification");
+        s.recover(None).unwrap();
+        assert_eq!(state(&lost), "interrupted");
+        assert!(!s.uncertain_path(&lost, 1).exists());
         // Without an end it was a crash, and goes on.
         let three = submit("three");
         s.recover(None).unwrap();

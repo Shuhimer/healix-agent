@@ -727,6 +727,7 @@ impl Server {
         v["paused"] = json!(self.rt.policy.paused());
         v["schema"] = json!(self.rt.db.schema_version()?);
         v["storage"] = self.rt.db.storage_stats();
+        v["storage"]["pending_outcomes"] = json!(lock(&self.ends).len());
         v["model"] = json!(self.rt.router.resolve("default").ok().map(|m| m.to_string()));
         v["clients"] = json!(lock(&self.conns).len());
         v["running_tasks"] = json!(lock(&self.running).len());
