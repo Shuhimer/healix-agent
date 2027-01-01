@@ -51,8 +51,9 @@ export class Wire {
         const call = this.pending.get(msg.id);
         this.pending.delete(msg.id);
         if (call && msg.error) {
-          const refused = msg.error.data?.reason !== "unknown_outcome";
-          call.reject(Object.assign(new Error(msg.error.message), { refused }));
+          const outcome = msg.error.data?.outcome;
+          const refused = msg.error.data?.reason !== "unknown_outcome" && outcome !== "pending" && outcome !== "unknown_outcome";
+          call.reject(Object.assign(new Error(msg.error.message), { refused, outcome }));
         } else if (call) call.resolve(msg.result);
       } catch {
         this.socket.close();

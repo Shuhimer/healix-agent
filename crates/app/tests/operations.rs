@@ -248,3 +248,27 @@ fn repeated_crashes_preserve_receipts_and_committed_transcript_bytes() {
         assert_eq!(messages[2 * i + 1]["text"], answer);
     }
 }
+
+#[test]
+fn a_starting_daemon_waits_for_the_writer_before_claiming_readiness() {
+    let e = Env::new();
+    e.ok(&["session", "create", "before"]);
+    let other = healix_storage::rusqlite::Connection::open(e.home().join("data/healix.db")).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let mut child = e.cmd(&["daemon", "start"]).spawn().unwrap();
+    let status = wait("the starting daemon", || {
+        assert!(child.try_wait().unwrap().is_none());
+        let out = e.run(&["--json", "daemon", "status", "--alive"]);
+        let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+        (value["starting"] == true).then_some((out.status, value))
+    });
+    assert!(!status.0.success());
+    assert_eq!(status.1["running"], false);
+    assert_eq!(status.1["ready"], false);
+    other.execute_batch("ROLLBACK").unwrap();
+    assert!(child.wait().unwrap().success());
+    let v = e.json(&["daemon", "status"]);
+    assert_eq!(v["ready"], true);
+    assert_eq!(v["starting"], false);
+    assert_eq!(v["healthy"], true);
+}

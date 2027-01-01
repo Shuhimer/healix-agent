@@ -1449,3 +1449,12 @@ OpenAI 호환 제공자 주소가 `https://openrouter.ai/api/v1`이면 제공자
 대화 파일을 복원하세요. `healix session recover NAME`은 파일을 다시 검사하고
 격리를 해제합니다. 작업은 자동으로 재개되지 않습니다. 파일이나 외부 시스템에
 이미 반영된 변경을 확인한 뒤 `healix task resume ID`로 재개하세요.
+
+### 지연된 요청 확인
+
+저장소가 사용 중이고 요청이 시작되지 않았다면 쓰기 작업이 끝날 때까지 기다리세요.
+결과가 불확실하면 같은 호스트에서 `healix task receipt 요청_ID`로 확인하세요.
+요청 성공이 기록된 경우에만 종료 코드가 0입니다. 실제 작업 결과는
+`healix task show 작업_ID`로 확인합니다. SDK에서는 `HealixError.requestId`를
+보관하고 서버가 `request.status`를 지원하면 `client.requestStatus(id)`를 호출하세요.
+브라우저에 초안이 남아 있어도 작업 중일 수 있습니다. 다시 보내기 전에 세션을 확인하세요.

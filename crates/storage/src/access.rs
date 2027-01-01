@@ -98,6 +98,10 @@ impl Db {
     /// do not queue a presence update behind a stalled task or an external
     /// writer. The closure is invoked at most once, inside a transaction.
     pub fn write_if_idle<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<Option<T>> {
+        Ok(self.try_write(|c| Ok(f(c)?))?.ok())
+    }
+
+    fn try_write<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<Result<T, &'static str>> {
         crate::blocking_write(|| {
             let start = Instant::now();
             let conn = loop {
@@ -106,7 +110,7 @@ impl Db {
                     Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
                     Err(std::sync::TryLockError::WouldBlock) => {
                         if start.elapsed() >= Duration::from_millis(20) {
-                            return Ok(None);
+                            return Ok(Err("writer_mutex"));
                         }
                         std::thread::sleep(Duration::from_millis(1));
                     }
@@ -119,20 +123,63 @@ impl Db {
             let acquired = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate);
             conn.busy_timeout(Duration::from_millis(ms.into()))?;
             let tx = match acquired {
-                Err(e)
+                Err(rusqlite::Error::SqliteFailure(e, _))
                     if matches!(
-                        e.sqlite_error_code(),
-                        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                        e.extended_code.get(),
+                        rusqlite::ffi::SQLITE_BUSY
+                            | rusqlite::ffi::SQLITE_BUSY_RECOVERY
+                            | rusqlite::ffi::SQLITE_BUSY_TIMEOUT
                     ) =>
                 {
-                    return Ok(None);
+                    self.access.busy.fetch_add(1, Relaxed);
+                    return Ok(Err("sqlite_busy"));
                 }
                 other => other?,
             };
             let value = f(&tx)?;
             tx.commit()?;
-            Ok(Some(value))
+            Ok(Ok(value))
         })
+    }
+
+    /// Wait only for admission. A late worker cannot begin the callback;
+    /// once entered, neither a statement nor COMMIT is ever retried.
+    pub async fn admit(
+        &self,
+        until: Instant,
+        f: impl FnOnce(&Connection) -> Result<()> + Send + 'static,
+    ) -> Result<Option<&'static str>> {
+        let slots = self.access.slots.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(Self::MAX))).clone();
+        let Ok(_permit) = slots.try_acquire_owned() else {
+            self.access.rejected.fetch_add(1, Relaxed);
+            return Ok(Some("queue_full"));
+        };
+        let mut cause = "deadline";
+        let mut work = Some(f);
+        let mut delay = Duration::from_millis(5);
+        while Instant::now() < until {
+            let db = self.clone();
+            let (result, remaining) = tokio::task::spawn_blocking(move || {
+                let result = db.try_write(|c| {
+                    if Instant::now() >= until {
+                        return Ok(false);
+                    }
+                    work.take().expect("admission callback runs once")(c)?;
+                    Ok(true)
+                });
+                (result, work)
+            })
+            .await?;
+            match result? {
+                Ok(true) => return Ok(None),
+                Ok(false) => return Ok(Some("deadline")),
+                Err(reason) => cause = reason,
+            }
+            work = remaining;
+            tokio::time::sleep(delay.min(until.saturating_duration_since(Instant::now()))).await;
+            delay = (delay * 2).min(Duration::from_millis(75));
+        }
+        Ok(Some(cause))
     }
 
     /// Read committed data. Inside a transaction use its connection instead.

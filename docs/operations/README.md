@@ -204,3 +204,12 @@ For a developer endurance run, use Node 24+, Playwright and Chromium.
 Run `node scripts/recovery-soak.cjs target/debug/healix 7200` from the repository.
 It uses a fresh temporary home, mock model, synthetic replay events and real
 daemon restarts. Pass 0 for a quick smoke test.
+
+### Writer contention at startup
+
+During a transient write lock, `daemon status --json` can report
+`starting: true` and `ready: false`. Startup waits up to 30 seconds
+for writer admission before recovery. Check for another writer, its
+transaction lifetime, disk space and directory permissions. Never remove
+a live lock file, WAL or shared memory. Check request receipts on the
+same daemon before repeating a change.
