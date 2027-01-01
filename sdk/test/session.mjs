@@ -229,3 +229,13 @@ test("reviewed changes, guarded session settings and per-run effort", { timeout:
   await assert.rejects(view.fork(), { code: "DENIED" });
   await assert.rejects(view.undoFile(file, { confirm: true }), { code: "DENIED" });
 });
+
+test("the receipt for a rejected change has no private reply", async (t) => {
+  const f = fixture(t);
+  const client = await createHealix(f);
+  f.shutdown.push(() => client.close());
+  const error = await client.sessions.create({ cwd: f.cwd, permission: "autonomous" }).catch((e) => e);
+  assert.equal(error.code, "RPC");
+  assert.equal(typeof error.requestId, "string");
+  assert.deepEqual(await client.requestStatus(error.requestId), { outcome: "failed" });
+});

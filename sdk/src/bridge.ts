@@ -19,6 +19,8 @@ export class HealixError extends Error {
     readonly code: Code,
     language: "en" | "ko" = "en",
     readonly rpcCode?: number,
+    readonly requestId?: string,
+    readonly outcome?: "pending" | "not_started" | "unknown_outcome",
   ) {
     super(messages[language][code]);
     this.name = "HealixError";
@@ -125,7 +127,11 @@ class Bridge {
     if (!reply) return;
     if (frame.error) {
       const n = frame.error.code;
-      reply.reject(this.error(n === -32003 ? "VERSION" : n === -32001 || n === -32002 ? "DENIED" : "RPC", n));
+      const code = n === -32003 ? "VERSION" : n === -32001 || n === -32002 ? "DENIED" : "RPC";
+      const data = frame.error.data;
+      const outcome = data?.outcome === "pending" || data?.outcome === "not_started" ? data.outcome
+        : data?.reason === "unknown_outcome" ? "unknown_outcome" : undefined;
+      reply.reject(new HealixError(code, this.options.language, n, undefined, outcome));
     } else reply.resolve(frame.result);
   }
 
@@ -227,7 +233,15 @@ export class Link {
   async request<T>(method: string, params: object = {}, change = false): Promise<T> {
     if (this.closed) throw this.error("CLOSED");
     if (this.connecting || this.bridge.failure) throw this.error("LOST");
-    return this.bridge.request<T>(method, change ? { ...params, request_id: randomUUID() } : params);
+    if (!change) return this.bridge.request<T>(method, params);
+    const id = randomUUID();
+    try {
+      return await this.bridge.request<T>(method, { ...params, request_id: id });
+    } catch (e) {
+      if (!(e instanceof HealixError)) throw e;
+      throw new HealixError(e.code, this.options.language, e.rpcCode, id,
+        e.code === "LOST" ? "unknown_outcome" : e.outcome);
+    }
   }
 
   require(cap: string) {

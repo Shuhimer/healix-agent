@@ -7,6 +7,9 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Bound writer admission before interactive changes, expose request
+  receipts and distinguish daemon startup from readiness during a lock.
+
 - Keep reconnecting after extended browser outages. Prioritize visible
   sessions, confirm sign-out with pending input and show disk pressure,
   buffered outcomes and sessions needing recovery.

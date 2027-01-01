@@ -21,6 +21,14 @@ const KV_STARTS: &str = "daemon_unclean_starts";
 /// For the lock of a daemon that has just ended.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 
+const WRITER_WAIT: Duration = Duration::from_secs(30);
+/// Also allow time to acquire the daemon lock and recover after admission.
+pub(crate) const START_WAIT: Duration = Duration::from_secs(45);
+
+fn startup_lock(app: &App) -> PathBuf {
+    app.paths.daemon_lock().with_file_name("daemon.starting")
+}
+
 pub async fn command(app: &App, cmd: DaemonCmd) -> Result<i32> {
     match cmd {
         DaemonCmd::Start => {
@@ -28,7 +36,7 @@ pub async fn command(app: &App, cmd: DaemonCmd) -> Result<i32> {
                 app.say(&json!({"running": true}), &view::t("daemon.already"));
                 return Ok(0);
             }
-            let pid = start(app, Duration::from_secs(20)).await?;
+            let pid = start(app, START_WAIT).await?;
             app.say(&json!({"started": true, "pid": pid}), &view::tf("daemon.started", &[("pid", &pid.to_string())]));
         }
         DaemonCmd::Stop => {
@@ -75,7 +83,9 @@ pub async fn command(app: &App, cmd: DaemonCmd) -> Result<i32> {
         }
         DaemonCmd::Status { alive } => {
             if !app.daemon_running().await {
-                app.say(&json!({"running": false}), &view::t("daemon.not_running"));
+                let starting = sys::FileLock::held(&startup_lock(app));
+                let message = if starting { "daemon.starting" } else { "daemon.not_running" };
+                app.say(&json!({"running": false, "ready": false, "starting": starting}), &view::t(message));
                 return Ok(exit::UNREACHABLE);
             }
             let c = app.open_daemon(app.identity("status")).await?;
@@ -85,12 +95,16 @@ pub async fn command(app: &App, cmd: DaemonCmd) -> Result<i32> {
                 c.link.get("ping", json!({})).await?;
                 let mut v = json!(c.link.hello());
                 v["running"] = json!(true);
+                v["ready"] = json!(true);
+                v["starting"] = json!(false);
                 app.say(&v, &crate::view::daemon(&v, false));
                 return Ok(0);
             }
             let mut v = c.link.get("daemon.info", json!({})).await?;
             let h = c.link.get("daemon.health", json!({})).await?;
             v["running"] = json!(true);
+            v["ready"] = json!(true);
+            v["starting"] = json!(false);
             v["web"] = crate::web::status(app);
             v["healthy"] = h["ok"].clone();
             v["resources"] = h["resources"].clone();
@@ -203,13 +217,44 @@ async fn own_database(app: &App, stop: &CancellationToken) -> Result<Option<heal
     }
 }
 
+/// Only retry the empty probe. Migration and recovery can have durable effects.
+async fn await_writer(
+    lock: &healix_storage::LockedDatabase,
+    stop: &CancellationToken,
+    limit: Duration,
+) -> Result<bool> {
+    let end = Instant::now() + limit;
+    let mut delay = 50;
+    while !stop.is_cancelled() {
+        if Instant::now() >= end {
+            bail!(view::t("err.startup_writer"));
+        }
+        if lock.writer_ready()? {
+            return Ok(!stop.is_cancelled());
+        }
+        let pause = Duration::from_millis(rand::random_range(delay / 2..=delay));
+        tokio::select! {
+            _ = stop.cancelled() => break,
+            _ = tokio::time::sleep(pause.min(end.saturating_duration_since(Instant::now()))) => {}
+        }
+        delay = (2 * delay).min(500);
+    }
+    Ok(false)
+}
+
 /// Serve until asked to stop. Returns the exit status.
 pub async fn run(app: &App, safe_mode: bool, detached: bool, stop: CancellationToken) -> Result<i32> {
     let lock = own_database(app, &stop)
         .await?
         .with_context(|| view::tf("err.other_daemon", &[("dir", &app.paths.data_dir.display().to_string())]))?;
+    // The daemon lock is also held by offline maintenance. Signal startup
+    // separately, and only while a live process holds this advisory lock.
+    let starting = sys::FileLock::database(&startup_lock(app), false).ok().flatten();
     if let Some(secs) = brand::told("SLOW_START").and_then(|s| s.parse().ok()) {
         tokio::time::sleep(Duration::from_secs(secs)).await;
+    }
+    if !await_writer(&lock, &stop, WRITER_WAIT).await? {
+        return Ok(0);
     }
     let rt = app.runtime(Some(&lock))?;
     let d = &app.config.daemon;
@@ -229,6 +274,7 @@ pub async fn run(app: &App, safe_mode: bool, detached: bool, stop: CancellationT
     // Local clients use the IPC bind as the readiness signal. Publish the web outcome first.
     let _web = crate::web::daemon(app, server.clone()).await;
     let mut listener = ipc::Listener::bind(&ipc::address(&app.paths), &others)?;
+    drop(starting);
     tracing::info!(version = brand::VERSION, safe_mode, address = ipc::address(&app.paths), "daemon ready");
     sys::sd_notify("READY=1");
     let s = server.clone();
@@ -349,7 +395,7 @@ async fn restart(app: &App) -> Result<u32> {
     if app.daemon_running().await {
         stop_of(app, by).await?;
     }
-    start_of(app, by, Duration::from_secs(20)).await
+    start_of(app, by, START_WAIT).await
 }
 
 /// Start it as it was started before, and wait until it answers.
@@ -767,7 +813,7 @@ pub async fn bridge(app: &App, start_daemon: bool, embedded: bool) -> Result<i32
     let c = Local::new(&app.paths);
     let mut r = c.open().await;
     if r.as_ref().is_err_and(|e| e.transient()) && start_daemon {
-        if let Err(e) = start(app, Duration::from_secs(20)).await {
+        if let Err(e) = start(app, START_WAIT).await {
             eprintln!("{e:#}");
         }
         r = c.open().await;
@@ -821,6 +867,41 @@ mod tests {
     use super::{start_again, status};
     use crate::view;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn writer_wait_respects_the_deadline_and_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let owner = healix_storage::LockedDatabase::acquire(&path).unwrap().unwrap();
+        assert!(owner.writer_ready().unwrap());
+        assert!(!path.exists());
+        let other = healix_storage::rusqlite::Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let stop = super::CancellationToken::new();
+        let wait = super::Duration::from_millis(80);
+        let error = super::await_writer(&owner, &stop, wait).await.unwrap_err();
+        assert_eq!(error.to_string(), view::t("err.startup_writer"));
+        let cancel = async {
+            tokio::task::yield_now().await;
+            stop.cancel();
+        };
+        let (result, ()) = tokio::join!(super::await_writer(&owner, &stop, super::WRITER_WAIT), cancel);
+        assert!(!result.unwrap());
+        other.execute_batch("ROLLBACK").unwrap();
+        assert!(owner.writer_ready().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_bad_database_is_not_a_busy_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        std::fs::write(&path, [42u8; 512]).unwrap();
+        let owner = healix_storage::LockedDatabase::acquire(&path).unwrap().unwrap();
+        let stop = super::CancellationToken::new();
+        let error = super::await_writer(&owner, &stop, super::Duration::from_millis(100)).await.unwrap_err();
+        let sql = error.downcast_ref::<healix_storage::rusqlite::Error>().expect("SQLite failure");
+        assert_eq!(sql.sqlite_error_code(), Some(healix_storage::rusqlite::ErrorCode::NotADatabase));
+    }
 
     #[test]
     fn startup_history_survives_a_busy_tick_and_clears_on_the_next() {

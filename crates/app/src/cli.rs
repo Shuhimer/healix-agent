@@ -1150,6 +1150,10 @@ pub struct TaskList {
 
 #[derive(Debug, Subcommand, Clone)]
 pub enum TaskCmd {
+    /// Check a request without repeating it
+    Receipt {
+        request: String,
+    },
     List(TaskList),
     /// Give a session work to do in the background
     Submit {

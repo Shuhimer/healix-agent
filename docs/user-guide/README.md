@@ -1288,3 +1288,13 @@ session and interrupts its work. Other sessions stay available. Run
 transcript as described in [Operations](../operations/README.md), then use
 `healix session recover NAME` to recheck and release it. Check external
 effects before using `healix task resume ID`. A release never resends a prompt.
+
+### Checking a delayed change
+
+If storage is busy and a change did not start, wait for the writer to
+finish. For an uncertain reply, use `healix task receipt REQUEST_ID`
+on the same host. Only a recorded successful request exits zero.
+Use `healix task show TASK_ID` for the task itself. In the SDK, keep
+`HealixError.requestId` and call `client.requestStatus(id)` when the
+server advertises `request.status`. Check the session before resending
+anything. A browser draft can still correspond to work in progress.

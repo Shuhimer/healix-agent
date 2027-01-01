@@ -4188,5 +4188,42 @@
       "Before the change the browser could not select the project filter, the activity test lacked output timestamps and a 10,000-event replay produced no grouped frames.",
       "Linux Chromium 156 with a local daemon and mock model covered read-only restoration, 50 reconnects, mobile review and ordered grouped delivery. A focused replay took 1296, 1095 and 1157 ms for 10k, 20k and 40k events. Maximum frame gaps were 67, 17 and 67 ms respectively. A full run under load saw a 117 ms maximum gap for 40k."
     ]
+  },
+  {
+    "id": "A-84",
+    "title": "Bound interactive writer admission and daemon startup",
+    "description": "Separate a known refusal from pending and uncertain work.",
+    "phase": 1,
+    "priority": "P1",
+    "dependencies": [
+      "A-80"
+    ],
+    "status": "implemented",
+    "acceptance": [
+      "Retry only transient contention before execution",
+      "Expose operator receipts without replay or payloads",
+      "Keep readiness false while waiting for a writer"
+    ],
+    "tests": [
+      "crates/server/tests/control.rs::receipts_distinguish_waiting_refusal_and_a_finished_change",
+      "crates/app/tests/operations.rs::a_starting_daemon_waits_for_the_writer_before_claiming_readiness"
+    ],
+    "verify": [
+      "cargo xtask verify",
+      "cargo xtask lint --target x86_64-pc-windows-gnu"
+    ],
+    "files": [
+      "crates/server/src/rpc/admission.rs",
+      "crates/storage/src/access.rs",
+      "crates/app/src/daemon.rs",
+      "docs/adr/0109-request-admission.md"
+    ],
+    "limitations": [
+      "The admission deadline does not bound execution or result persistence."
+    ],
+    "evidence": [
+      "The old server exceeded the two-second regression deadline. The new server returned not_started without a late insert and allowed a subsequent deliberate submission.",
+      "On Linux a startup failure at 10.06 s became readiness after a 24 s lock at 24.36 s and a bounded failure at 30.08 s for a persistent lock."
+    ]
   }
 ]

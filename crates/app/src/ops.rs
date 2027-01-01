@@ -1599,6 +1599,17 @@ pub fn transcript(v: &Value) -> String {
 async fn task(link: &Arc<Link>, cmd: TaskCmd, out: &Out<'_>) -> Result<i32> {
     match cmd {
         TaskCmd::List(_) => {}
+        TaskCmd::Receipt { request } => {
+            let v = link.get("request.status", json!({"request_id":request})).await?;
+            let key = match v["outcome"].as_str() {
+                Some("succeeded") => "ops.receipt_ok",
+                Some("pending") => "ops.receipt_pending",
+                Some("failed") => "ops.receipt_failed",
+                _ => "ops.receipt_unknown",
+            };
+            out.put(&v, |_| out.lang.t(key));
+            return Ok(i32::from(v["outcome"] != "succeeded"));
+        }
         TaskCmd::Submit { session, prompt, opts } => {
             let p = json!({"session": session, "prompt": prompt.join(" "), "background": true});
             let p = merge(p, task_params(&opts));

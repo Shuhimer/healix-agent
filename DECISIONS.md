@@ -115,3 +115,4 @@ Decision, Not chosen, Consequences. Take the next free number in `main` and add 
 | 0106 | [Keep unreadable conversations out of automatic recovery](docs/adr/0106-isolated-recovery.md) |
 | 0107 | [Restore browser tabs after long outages](docs/adr/0107-browser-reconnection.md) |
 | 0108 | [Bound browser replay and restore a layout without control](docs/adr/0108-browser-layout-and-replay.md) |
+| 0109 | [Bound waiting before execution and distinguish uncertain outcomes](docs/adr/0109-request-admission.md) |
