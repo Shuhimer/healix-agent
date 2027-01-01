@@ -219,3 +219,52 @@ test("a completion-only public summary has no invented interval or private fallb
   assert.equal(a.rows()[0].text,"second");
   assert.ok(!JSON.stringify(a.rows()).includes("hidden"));
 });
+
+test("live activity retains the latest accepted output time per attempt and ends agent timing", async () => {
+  const { activity } = await import("../web/feed.js");
+  const a = activity("s");
+  a.reset("host");
+  const task = { session_id:"s", host_id:"host", task_id:"t", call_id:"x", attempt_id:"one" };
+  const push = (kind, at, payload) => a.push({ kind, session:"s", at, payload });
+  const first = "2026-01-01T00:00:00Z", next = "2026-01-01T00:00:45Z";
+  push("command.started", first, task);
+  push("command.output", next, { ...task, offset:0, end:1, chunk:"A" });
+  push("command.output", first, { ...task, offset:0, end:1, chunk:"A" });
+  assert.equal(a.rows()[0].lastOutput, next);
+  const agent = { id:"a", run_id:"r", role:"test", state:"running", started_at:first };
+  push("agent.updated", first, agent);
+  push("agent.updated", next, { ...agent, state:"completed" });
+  assert.equal(a.rows().find(r => r.id === "a").elapsed, 45000);
+});
+
+test("a grouped notification has one ordered session and cannot carry a decision", async () => {
+  const { Wire } = await import("../web/wire.js");
+  const previousSocket = globalThis.WebSocket, previousLocation = globalThis.location;
+  try {
+    globalThis.location = { protocol: "https:", host: "local.invalid" };
+    globalThis.WebSocket = class {
+      close() { this.closed = true; }
+    };
+    const first = { session: "s", kind: "message.assistant", seq: 4 };
+    const output = { session: "s", kind: "tool.output", seq: 6 };
+    const check = (events, valid = false) => {
+      const got = [];
+      const link = new Wire("", (event, sub) => got.push([sub,event]), () => {});
+      link.socket.onopen();
+      link.socket.onmessage({ data: JSON.stringify({method:"event.batch", params:{sub:"a", events}}) });
+      assert.deepEqual(got, valid ? events.map(e => ["a",e]) : []);
+      assert.equal(!!link.socket.closed, !valid);
+      link.socket.onclose();
+    };
+    check([first, output], true);
+    check([output, first]);
+    check([first, { ...output, session: "elsewhere" }]);
+    check([first, { ...output, kind: "approval.requested" }]);
+    check([first, { ...output, seq: 0 }]);
+    check(Array.from({length:33}, (_,i) => ({ ...first, seq:i+1 })));
+  } finally {
+    globalThis.WebSocket = previousSocket;
+    if (previousLocation === undefined) delete globalThis.location;
+    else globalThis.location = previousLocation;
+  }
+});

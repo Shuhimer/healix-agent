@@ -1027,8 +1027,26 @@ all tabs. A small screen shows one pane until the layout fits again.
 With three or more tabs and enough room, choose the grid for up to four
 sessions. With three, the bottom pane spans both columns. Pin the focused
 tab to hide its close button until you unpin it. The grid prefers pinned
-tabs when filling free slots. Pins and layout survive a reconnect on this
-page and disappear on reload or sign-out.
+tabs when filling free slots. Your layout survives a reconnect. By default
+it disappears on reload or sign-out.
+
+Star a session to find it in **Favorites**. Filter the loaded list by
+project, recent visits, unread activity or task outcome. Page or search
+for older sessions. Older daemons may omit outcomes. **Tab options** →
+**Close finished tabs** closes completed sessions in the browser only.
+It leaves pins, drafts, pending requests and running work alone.
+
+With **Restore tabs on reload**, the current browser tab remembers IDs,
+favorites, pins and split positions in session storage. Restored sessions
+must still be listed by the same server. They open read-only. Take control
+explicitly to send input. Clearing the option or signing out removes this
+layout. Drafts and images do not survive a reload.
+
+Open **Full screen** on a code block, patch, approval command or job output.
+Expand long code blocks before copying. Long file patches offer **Show more
+changes**. If an approval diff is incomplete, decide in the terminal.
+Closing the viewer restarts the short approval delay. Activity shows timers,
+exit codes and the age of the last observed command output when available.
 
 Use **Session activity** (Alt+J) to find pending requests and running work.
 Choose a session to inspect it. Approvals still require control and a decision
@@ -1042,7 +1060,7 @@ Alt+G searches loaded messages in the current pane. Enter and Shift+Enter
 move between matches. Alt+Enter focuses a result and Escape closes search.
 
 If the server supports images, attach, paste or drop one PNG, JPEG or WebP
-(up to 3.75 MB) in an idle chat. Review the preview and remove it if needed.
+(up to 3.75 MB) in an idle chat. Tap the preview to enlarge it, replace it or remove it.
 Send with a text prompt. The original file may include location metadata.
 There is no automatic send or retry.
 

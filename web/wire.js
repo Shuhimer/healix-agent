@@ -34,6 +34,20 @@ export class Wire {
       try {
         const msg = JSON.parse(data);
         if (msg.method === "event") return receive(msg.params.event, msg.params.sub);
+        if (msg.method === "event.batch") {
+          const { events, sub } = msg.params;
+          if (!Array.isArray(events) || events.length < 2 || events.length > 32 || !events[0]?.session)
+            throw new Error();
+          // Validate the entire group before advancing a single cursor.
+          let last = 0;
+          for (const event of events) {
+            if (!Number.isSafeInteger(event.seq) || event.seq <= last || event.session !== events[0].session ||
+                !["message.user", "message.assistant", "tool.output"].includes(event.kind)) throw new Error();
+            last = event.seq;
+          }
+          for (const event of events) receive(event, sub);
+          return;
+        }
         const call = this.pending.get(msg.id);
         this.pending.delete(msg.id);
         if (call && msg.error) {

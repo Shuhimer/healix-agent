@@ -375,6 +375,18 @@ without a gap and without repetition:
 {"jsonrpc":"2.0","method":"event","params":{"sub":"s1","event":{"seq":418,"at":"2026-01-01T00:00:00Z","kind":"message.assistant","session":"2da2bdb2","payload":{},"v":1}}}
 ```
 
+If `hello.capabilities` contains `event.batch`, a single-session subscription
+may request `batch_events: true`. Keep accepting individual events. The
+daemon may also send one notification with method `event.batch` and params
+`{"sub":"s1","events":[...]}`. Each member of `events` is the same object
+as `params.event` above, in delivery order. Apply the usual cursor and
+deduplication rules to **each** member. These groups hold 2–32 adjacent
+stored records of kinds `message.user`, `message.assistant`, `tool.output`
+for one session, in at most 16 KiB including the envelope (excluding LF).
+The daemon never waits for more records. Transient previews, requests,
+task outcomes and larger individual events keep their normal framing.
+There is no batching of client requests or RPC replies.
+
 `steps.changed` carries the whole list of the steps that the agent noted for its
 current work: `list` with `id`, `title` and `status`, `more` for how many of them
 were left out, `done`, `total` and `current`. An empty `list` means that there is

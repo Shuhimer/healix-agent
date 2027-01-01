@@ -13,10 +13,12 @@ function destination(raw) {
   } catch { /* Leave malformed destinations visible as typed. */ }
 }
 
-export function markdown(root, source) {
+export function markdown(root, source, decorate) {
   const text = String(source ?? "");
   root.classList.add("markdown");
-  if (text.length > 131072) {
+  // A single ordinary line has no block or inline syntax to tokenize.
+  if (text.length > 131072 || (text.trim() && !/[\n\r#>`~*_\[\\]/.test(text)
+      && !/^ *(?:[-+]|\d{1,9}[.)])(?:\s|--)/.test(text))) {
     root.textContent = text;
     return;
   }
@@ -86,6 +88,7 @@ export function markdown(root, source) {
         const pre = add(root,"pre");
         if (code[2]) add(pre,"small",code[2]);
         add(pre,"code",lines.slice(from,i).join("\n"));
+        decorate?.(pre, i - from);
       } else if (heading) inline(add(root,"h"+heading[1].length),heading[2]);
       else if (divider) add(root,"hr");
       else if (quoted) {

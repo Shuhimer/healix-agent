@@ -40,8 +40,10 @@ The login is a cookie and a key in sessionStorage; see
 [the transport](0069-browser-transport.md#authentication) for the reason. The key survives a
 reload and is removed when a person signs out or the server refuses it. A new tab has the
 cookie but not the key and asks for a code. As there is one cookie for all tabs, signing in there ends
-the login of the tab before at its next reload or reconnection. Nothing
-else is written to browser storage, neither conversations nor application state.
+the login of the tab before at its next reload or reconnection. By default the key
+is the only value written to browser storage. [ADR 108](0108-browser-layout-and-replay.md)
+permits an opt-in layout with opaque IDs and geometry in the same tab.
+Never persist conversations, approvals, images or drafts in browser storage.
 
 ## Verification
 
@@ -58,7 +60,7 @@ Check the transport with `tsc --allowJs --checkJs --target es2022 --module es202
 ## Scope
 
 This version presents one daemon. Multi-host navigation remains in the
-terminal dashboard. A reload loses unsent drafts and local display choices.
+terminal dashboard. A reload loses unsent drafts and, by default, local display choices.
 
 ## Several sessions in a page
 

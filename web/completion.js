@@ -524,23 +524,26 @@ export function completion({ draft, form, t, context, action, catalog = () => ({
 
 // A single unsent image stays in this composer. The server validates the
 // original bytes again, enforces the session's budget and checks the model.
-export function imageDraft({ $, t, allowed, sync, notice }) {
+export function imageDraft({ $, t, allowed, sync, notice, openReader }) {
   const input = $("pictureInput"), preview = $("picture"), picker = $("pictureChoose");
-  const canvas = preview.querySelector("canvas"), remove = preview.querySelector("button");
+  const canvas = preview.querySelector("canvas"), remove = preview.querySelector('[data-label="pictureRemove"]');
+  const replace = $("pictureReplace"), zoom = $("pictureZoom");
+  let original;
   const draft = $("prompt");
   let data = "", loading = false, generation = 0;
   function clear() {
     generation++;
     if (!loading && !data) return;
+    original = null;
     data = input.value = "";
     loading = false;
     preview.hidden = true;
     canvas.getContext("2d").clearRect(0, 0, 44, 44);
   }
-  async function add(files) {
+  async function add(files, replacing = false) {
     if (!allowed()) return notice(t("picturePrompt"));
     const file = files[0];
-    if (loading || data || files.length !== 1 || !file.size || file.size > 3750000 ||
+    if (loading || (data && !replacing) || files.length !== 1 || !file.size || file.size > 3750000 ||
         !["image/png", "image/jpeg", "image/webp"].includes(file.type)) return notice(t("pictureType"));
     const revision = ++generation;
     loading = true;
@@ -561,6 +564,7 @@ export function imageDraft({ $, t, allowed, sync, notice }) {
       }
       const parts = [];
       for (let i = 0; i < bytes.length; i += 8192) parts.push(String.fromCharCode(...bytes.subarray(i, i + 8192)));
+      original = file;
       data = btoa(parts.join(""));
       preview.hidden = false;
       notice();
@@ -578,8 +582,25 @@ export function imageDraft({ $, t, allowed, sync, notice }) {
     if (allowed()) input.click();
   };
   input.onchange = () => {
-    if (input.files.length) add(Array.from(input.files));
+    if (input.files.length) add(Array.from(input.files), !!data);
     input.value = "";
+  };
+  replace.onclick = picker.onclick;
+  zoom.onclick = async () => {
+    if (!original || loading) return;
+    const version = generation;
+    try {
+      const bitmap = await createImageBitmap(original);
+      try {
+        if (version !== generation || !zoom.isConnected || !allowed()) return;
+        const large = document.createElement("canvas");
+        const factor = Math.min(1, 2000 / Math.max(bitmap.width, bitmap.height));
+        large.width = Math.max(1, bitmap.width * factor);
+        large.height = Math.max(1, bitmap.height * factor);
+        large.getContext("2d").drawImage(bitmap, 0, 0, large.width, large.height);
+        openReader(t("zoom"), large);
+      } finally { bitmap.close(); }
+    } catch { notice(t("pictureType")); }
   };
   remove.onclick = () => {
     clear();
@@ -608,6 +629,7 @@ export function imageDraft({ $, t, allowed, sync, notice }) {
     sync(supported, pending) {
       picker.hidden = !supported;
       picker.disabled = !allowed() || loading || !!data;
+      replace.disabled = zoom.disabled = !allowed() || loading;
       remove.disabled = pending;
     },
   };

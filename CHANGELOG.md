@@ -18,6 +18,11 @@ versions follow [Semantic Versioning](https://semver.org/).
   and omit uncertain line counts. Render italics and visible link destinations
   in styled replies. Restore Ctrl+Z and fg for eligible npm launches.
 
+- Group browser sessions by project, mark favorites, close finished tabs
+  and optionally restore read-only panes on reload. Inspect code, patches,
+  approvals and draft images full screen. Show elapsed time and task
+  results. Deliver long chat histories in bounded groups when negotiated.
+
 - Find loaded chat messages and pending session requests on the web.
   Review activity beside wide chats, opt into private alerts and preview
   an image before sending it from a phone or desktop.
