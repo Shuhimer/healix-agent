@@ -4148,7 +4148,8 @@
     "phase": 1,
     "priority": "P2",
     "dependencies": [
-      "A-80"
+      "A-80",
+      "A-82"
     ],
     "status": "implemented",
     "acceptance": [
@@ -4184,7 +4185,8 @@
       "Reload restores only known sessions in the current directory response. Rendering times depend on device load and daemon scheduling."
     ],
     "evidence": [
-      "Before the change the browser could not select the project filter, the activity test lacked output timestamps and a 10,000-event replay produced no grouped frames."
+      "Before the change the browser could not select the project filter, the activity test lacked output timestamps and a 10,000-event replay produced no grouped frames.",
+      "Linux Chromium 156 with a local daemon and mock model covered read-only restoration, 50 reconnects, mobile review and ordered grouped delivery. A focused replay took 1296, 1095 and 1157 ms for 10k, 20k and 40k events. Maximum frame gaps were 67, 17 and 67 ms respectively. A full run under load saw a 117 ms maximum gap for 40k."
     ]
   }
 ]
