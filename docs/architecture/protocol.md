@@ -618,3 +618,17 @@ transcript_access), `last_task_state` and the latest task's `recovery`.
 The storage object in `daemon.info` may include `oldest_pending_ms` (zero
 when empty), `pressure` (unknown, normal, warn, conserve or critical) and
 `recovery_required` (number of held conversations).
+
+### Change receipts
+
+When hello advertises `request.status`, an operator may call it with
+`{"request_id":"…"}` on the original server. It returns only `outcome`.
+`pending` means the handler is active, `succeeded` or `failed` describes
+the recorded RPC reply, and `unknown_outcome` includes missing, expired
+and incomplete records. A failed RPC can have partial effects. A live
+storage refusal with `error.data.outcome = not_started` is different
+from an absent receipt. The server may return a diagnostic `cause`
+such as `queue_full`, `writer_mutex` or `sqlite_busy`. Keep the local
+request ID. Only standard CLI IDs may be echoed. Older clients still
+receive an RPC error with a message. Never infer permission to retry
+from a missing receipt or a dropped connection.

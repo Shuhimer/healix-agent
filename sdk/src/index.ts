@@ -232,6 +232,12 @@ export async function createHealix(options: Options = {}) {
         return models.map((row) => row.model);
       },
     },
+    requestStatus: async (requestId: string) => {
+      link.require("request.status");
+      return link.request<{ outcome: "succeeded" | "failed" | "pending" | "unknown_outcome" }>(
+        "request.status", { request_id: requestId },
+      );
+    },
     sessions: {
       list: async () => {
         if (!link.hello.capabilities.includes("session_pages"))

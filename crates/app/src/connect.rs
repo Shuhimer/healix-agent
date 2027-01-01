@@ -14,7 +14,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
 use std::sync::Arc;
-use std::time::Duration;
 
 /// What every command needs.
 #[derive(Clone)]
@@ -265,7 +264,7 @@ impl App {
             }
         }
         if e.auto_start_daemon && !crate::update::by_agent() {
-            crate::daemon::start(self, Duration::from_secs(20)).await?;
+            crate::daemon::start(self, crate::daemon::START_WAIT).await?;
             return self.open_daemon(me).await;
         }
         if e.default_mode == "daemon" {

@@ -1977,7 +1977,13 @@ function pane(sid, summary, watch = false) {
     const key = epoch;
     const row = await socket.call("task.get", { id: attempt.task }).catch(() => null);
     if (key !== epoch || socket !== link || attempt !== delivery) return;
-    notice(received(attempt, row) ? t("received") : t("unknown") + " " + attempt.task);
+    if (received(attempt, row)) return notice(t("received"));
+    if (hello.capabilities.includes("request.status")) {
+      const receipt = await socket.call("request.status", { request_id: attempt.task.slice(4) }).catch(() => null);
+      if (key !== epoch || socket !== link || attempt !== delivery) return;
+      if (receipt?.outcome === "pending") return notice(t("requestPending") + " " + attempt.task);
+    }
+    notice(t("unknown") + " " + attempt.task);
   }
 
   async function send(prompt) {
@@ -2025,7 +2031,7 @@ function pane(sid, summary, watch = false) {
     } catch (err) {
       if (!submitting || err.refused) {
         attempt.input = "";
-        if (attempt === delivery) notice(/database (?:table )?is locked|SQLITE_BUSY/i.test(err.message)
+        if (attempt === delivery) notice(err.outcome === "not_started" || /database (?:table )?is locked|SQLITE_BUSY/i.test(err.message)
           ? t("storageBusy") : err.message || t("unknown"));
       } else {
         attempt.uncertain = true;

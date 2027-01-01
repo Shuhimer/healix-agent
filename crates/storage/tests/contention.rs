@@ -231,3 +231,46 @@ fn nested_writer_is_rejected_without_waiting_for_itself() {
     .unwrap();
     assert!(db.get("nested").unwrap().is_none());
 }
+
+#[tokio::test]
+async fn an_admission_timeout_cannot_leave_a_late_writer_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("db")).unwrap();
+    let (release, wait) = mpsc::channel();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let first = db.clone();
+    let job = tokio::spawn(async move {
+        first
+            .write_async(move |_| {
+                started.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(10))?;
+                Ok(())
+            })
+            .await
+    });
+    ready.await.unwrap();
+    let writer = db.clone();
+    let deadline = std::time::Instant::now() + Duration::from_millis(250);
+    let change = tokio::spawn(async move {
+        writer
+            .admit(deadline, |c| {
+                c.execute("INSERT INTO kv VALUES('late','bad','now')", [])?;
+                Ok(())
+            })
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while db.storage_stats()["admitting"] != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(db.storage_stats()["pending"], 2);
+    assert_eq!(change.await.unwrap().unwrap(), Some("writer_mutex"));
+    release.send(()).unwrap();
+    job.await.unwrap().unwrap();
+    db.set("after", "ok").unwrap();
+    assert_eq!(db.storage_stats()["pending"], 0);
+    assert!(db.get("late").unwrap().is_none());
+}

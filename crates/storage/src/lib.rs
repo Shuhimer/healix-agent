@@ -67,7 +67,44 @@ fn daemon_lock(path: &Path) -> PathBuf {
     path.with_file_name("daemon.lock")
 }
 
+fn protect_database(path: &Path) {
+    // Any program of the account can open it to others. The files beside
+    // it get its permissions when they are made. A group stays.
+    for end in ["", "-wal", "-shm"] {
+        let mut p = path.as_os_str().to_owned();
+        p.push(end);
+        healix_core::paths::close(Path::new(&p), 0o007);
+    }
+}
+
 impl LockedDatabase {
+    /// Probe writer admission before recovery. Never create a database,
+    /// migrate a schema, or retry a transaction that has started.
+    pub fn writer_ready(&self) -> Result<bool> {
+        if !self.path.try_exists()? {
+            return Ok(true);
+        }
+        protect_database(&self.path);
+        let mut conn = Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        conn.busy_timeout(Duration::ZERO)?;
+        match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if matches!(
+                    e.extended_code.get(),
+                    rusqlite::ffi::SQLITE_BUSY
+                        | rusqlite::ffi::SQLITE_BUSY_RECOVERY
+                        | rusqlite::ffi::SQLITE_BUSY_TIMEOUT
+                ) =>
+            {
+                Ok(false)
+            }
+            result => {
+                result?.rollback()?;
+                Ok(true)
+            }
+        }
+    }
+
     pub fn acquire(path: &Path) -> Result<Option<Self>> {
         let lock = healix_platform::sys::FileLock::database(&daemon_lock(path), false)?;
         Ok(lock.map(|_lock| Self { path: path.into(), _lock }))
@@ -107,13 +144,7 @@ impl Db {
         if !existed {
             private(path)?;
         } else {
-            // Any program of the account can open it to others. The files beside
-            // it get its permissions when they are made. A group stays.
-            for end in ["", "-wal", "-shm"] {
-                let mut p = path.as_os_str().to_owned();
-                p.push(end);
-                healix_core::paths::close(Path::new(&p), 0o007);
-            }
+            protect_database(path);
         }
         let db = Self::init(conn, path.into(), existed, owner)?;
         if existed {

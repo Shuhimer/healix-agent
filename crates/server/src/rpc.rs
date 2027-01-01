@@ -1,4 +1,5 @@
 //! The protocol: connections, authorization, exactly-once changes, methods.
+mod admission;
 pub(crate) mod auto;
 pub(crate) mod control;
 mod subscribe;
@@ -25,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 /// Optional features a client may look for before using them.
 pub const CAPABILITIES: &[&str] = &[
     "sessions",
+    "request.status",
     "session.auto_approve",
     "session.auto_shortcut",
     "session.require_model",
@@ -120,7 +122,8 @@ fn access(method: &str) -> Option<Access> {
         | "model.list" | "file.find" | "grant.list" | "grant.check" | "grant.report" | "instruction.list"
         | "agent.definitions" | "task.result" => Read,
         "session.check" | "session.auto_history" | "command.active" | "session.file_changes" => Read,
-        "daemon.stop"
+        "request.status"
+        | "daemon.stop"
         | "daemon.retire"
         | "session.create"
         | "session.auto_approve"
@@ -444,6 +447,7 @@ impl Server {
                 },
                 _ = closed.cancelled() => break,
             };
+            let until = Instant::now() + Duration::from_millis(1400);
             let Ok(slot) = slots.clone().acquire_owned().await else { break };
             let (me, conn) = (self.clone(), conn.clone());
             // Independent of the connection: an accepted change is completed.
@@ -458,7 +462,7 @@ impl Server {
                 let method = req["method"].as_str().unwrap_or("").to_string();
                 let (name, out) = (method.clone(), conn.out.clone());
                 let p = req.get_mut("params").map(Value::take).unwrap_or_default();
-                let r = answered(&method, async move { me.handle(&conn, &name, &p).await }).await;
+                let r = answered(&method, async move { me.handle(&conn, &name, &p, until).await }).await;
                 let _ = out.send(reply(&req["id"], &method, r)).await;
             });
         }
@@ -576,7 +580,13 @@ impl Server {
         }
     }
 
-    async fn handle(self: &Arc<Self>, conn: &Arc<Conn>, method: &str, p: &Value) -> Result<Value, RpcError> {
+    async fn handle(
+        self: &Arc<Self>,
+        conn: &Arc<Conn>,
+        method: &str,
+        p: &Value,
+        until: Instant,
+    ) -> Result<Value, RpcError> {
         let Some(a) = access(method) else {
             return Err(RpcError::said(
                 code::NO_METHOD,
@@ -592,6 +602,9 @@ impl Server {
         let Some(id) = p["request_id"].as_str().filter(|s| (8..=100).contains(&s.len())) else {
             return Err(RpcError::new(code::INVALID, "a change needs a request_id"));
         };
+        if method == "request.status" {
+            return self.receipt(id);
+        }
         let Some(pass) = self.rt.gate.enter().await else {
             return Err(RpcError::said(code::BUSY, Said::new("e.the_daemon_is_being_replaced")));
         };
@@ -605,14 +618,25 @@ impl Server {
             return self.call(conn, method, p).await.map_err(RpcError::from);
         }
         let turn = Turn::new(&self.inflight, id);
-        let _one = turn.gate.lock().await;
-        self.once(conn, method, id, p).await
+        let _one = tokio::time::timeout_at(until.into(), turn.gate.lock()).await.map_err(|_| admission::pending(id))?;
+        self.once(conn, method, id, p, until).await
     }
 
     /// Do what a request asks unless that has been done, or may have been. The
     /// caller holds the gate of its id.
-    async fn once(self: &Arc<Self>, conn: &Arc<Conn>, method: &str, id: &str, p: &Value) -> Result<Value, RpcError> {
-        let known = self.rt.db.row("SELECT method, response FROM client_requests WHERE request_id=?1", [id])?;
+    async fn once(
+        self: &Arc<Self>,
+        conn: &Arc<Conn>,
+        method: &str,
+        id: &str,
+        p: &Value,
+        until: Instant,
+    ) -> Result<Value, RpcError> {
+        let known = self
+            .rt
+            .db
+            .row("SELECT method, response FROM client_requests WHERE request_id=?1", [id])
+            .map_err(|e| admission::storage_error(e, id, "lookup"))?;
         if let Some(k) = known {
             if k["method"] != method {
                 return Err(RpcError::new(code::INVALID, "request_id was used for something else"));
@@ -629,37 +653,14 @@ impl Server {
                 Err(_) => Ok(k["response"]["result"].clone()),
             };
         }
-        // Keep the gate until the worker answers. In particular a delayed
-        // marker must never race a second execution of a non-repeatable job.
-        let store = |response: Value, audit: Option<(String, String, Value)>| {
-            let (id, method) = (id.to_owned(), method.to_owned());
-            self.rt.db.finish_write(move |db| {
-                db.exec(
-                    "INSERT INTO client_requests VALUES(?1,?2,?3,?4) ON CONFLICT DO UPDATE SET response=?3",
-                    params![id, method, response.to_string(), now()],
-                )?;
-                if let Some((actor, target, detail)) = audit {
-                    db.audit(&actor, &method, &target, &detail)?;
-                }
-                Ok(())
-            })
-        };
         // Pin the request before waiting for the durable journal marker.
         let approval = (method == "approval.resolve").then(|| self.awaiting_approval(conn, p)).transpose()?;
-        if !repeatable(method)
-            && let Err(e) = store(json!({"started": self.instance_id}), None).await
-        {
-            // Without a record nobody would know that it was done. Only
-            // stopping the daemon must be possible with any database.
-            if method != "daemon.stop" {
-                return Err(e.into());
-            }
-        }
+        self.admit_request(method, id, until).await?;
         let r = match approval {
             Some(request) => self.resolve_approval(conn, p, request),
             None => self.call(conn, method, p).await,
         }
-        .map_err(RpcError::from);
+        .map_err(|e| admission::storage_error(e, id, "execution"));
         let stored = match &r {
             Ok(v) => json!({"result": v}),
             Err(e) => json!({"error": e}),
@@ -668,7 +669,21 @@ impl Server {
         let what = json!({"client": conn.name, "ok": r.is_ok()});
         let audit = (format!("client:{}", conn.user), target.to_owned(), what);
         // It is done, whatever becomes of its record.
-        if let Err(e) = store(stored, Some(audit)).await {
+        let (key, action) = (id.to_owned(), method.to_owned());
+        if let Err(e) = self
+            .rt
+            .db
+            .finish_write(move |db| {
+                db.tx(|c| {
+                    c.execute(
+                        "INSERT INTO client_requests VALUES(?1,?2,?3,?4) ON CONFLICT DO UPDATE SET response=?3",
+                        params![key, action, stored.to_string(), now()],
+                    )?;
+                    healix_storage::audit_in(c, &audit.0, &action, &audit.1, &audit.2)
+                })
+            })
+            .await
+        {
             tracing::error!(method, "keeping the answer to a request failed: {e:#}");
         }
         r

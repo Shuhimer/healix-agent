@@ -7,7 +7,7 @@ use crate::{
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
@@ -16,6 +16,7 @@ pub(super) struct Access {
     next: AtomicUsize,
     pub backup: Option<Mutex<Connection>>,
     gate: Arc<Gate>,
+    admitting: OnceLock<Arc<tokio::sync::Semaphore>>,
     wal: Mutex<Option<(u64, u32, u32, Instant)>>,
     rejected: AtomicU64,
     read_wait: AtomicU64,
@@ -135,16 +136,22 @@ impl Db {
     /// do not queue a presence update behind a stalled task or an external
     /// writer. The closure is invoked at most once, inside a transaction.
     pub fn write_if_idle<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<Option<T>> {
+        Ok(self.try_write(|c| Ok(f(c)?))?.ok())
+    }
+
+    fn try_write<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<Result<T, &'static str>> {
         crate::blocking_write(|| {
             let start = Instant::now();
-            let Some(_permit) = self.access.gate.enter(Class::User, Duration::from_millis(20)) else { return Ok(None) };
+            let Some(_permit) = self.access.gate.enter(Class::User, Duration::from_millis(20)) else {
+                return Ok(Err("writer_mutex"));
+            };
             let conn = loop {
                 match self.conn.try_lock() {
                     Ok(c) => break c,
                     Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
                     Err(std::sync::TryLockError::WouldBlock) => {
                         if start.elapsed() >= Duration::from_millis(20) {
-                            return Ok(None);
+                            return Ok(Err("writer_mutex"));
                         }
                         std::thread::sleep(Duration::from_millis(1));
                     }
@@ -157,14 +164,17 @@ impl Db {
             let acquired = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate);
             conn.busy_timeout(Duration::from_millis(ms.into()))?;
             let tx = match acquired {
-                Err(e)
+                Err(rusqlite::Error::SqliteFailure(e, _))
                     if matches!(
-                        e.sqlite_error_code(),
-                        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                        e.extended_code.get(),
+                        rusqlite::ffi::SQLITE_BUSY
+                            | rusqlite::ffi::SQLITE_BUSY_RECOVERY
+                            | rusqlite::ffi::SQLITE_BUSY_TIMEOUT
                     ) =>
                 {
+                    self.access.busy.fetch_add(1, Relaxed);
                     self.access.gate.failed();
-                    return Ok(None);
+                    return Ok(Err("sqlite_busy"));
                 }
                 other => other?,
             };
@@ -172,11 +182,54 @@ impl Db {
             let result = (|| {
                 let value = f(&tx)?;
                 tx.commit()?;
-                Ok(Some(value))
+                Ok(Ok(value))
             })();
             self.access.gate.outcome(&result, conn.total_changes() != before);
             result
         })
+    }
+
+    const ADMISSION_LIMIT: usize = 64;
+
+    /// Wait only for admission. A late worker cannot begin the callback;
+    /// once entered, neither a statement nor COMMIT is ever retried.
+    pub async fn admit(
+        &self,
+        until: Instant,
+        f: impl FnOnce(&Connection) -> Result<()> + Send + 'static,
+    ) -> Result<Option<&'static str>> {
+        let slots =
+            self.access.admitting.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(Self::ADMISSION_LIMIT))).clone();
+        let Ok(_permit) = slots.try_acquire_owned() else {
+            self.access.rejected.fetch_add(1, Relaxed);
+            return Ok(Some("queue_full"));
+        };
+        let mut cause = "deadline";
+        let mut work = Some(f);
+        let mut delay = Duration::from_millis(5);
+        while Instant::now() < until {
+            let db = self.clone();
+            let (result, remaining) = tokio::task::spawn_blocking(move || {
+                let result = db.try_write(|c| {
+                    if Instant::now() >= until {
+                        return Ok(false);
+                    }
+                    work.take().expect("admission callback runs once")(c)?;
+                    Ok(true)
+                });
+                (result, work)
+            })
+            .await?;
+            match result? {
+                Ok(true) => return Ok(None),
+                Ok(false) => return Ok(Some("deadline")),
+                Err(reason) => cause = reason,
+            }
+            work = remaining;
+            tokio::time::sleep(delay.min(until.saturating_duration_since(Instant::now()))).await;
+            delay = (delay * 2).min(Duration::from_millis(75));
+        }
+        Ok(Some(cause))
     }
 
     /// Read committed data. Inside a transaction use its connection instead.
@@ -230,7 +283,9 @@ impl Db {
     pub fn storage_stats(&self) -> serde_json::Value {
         let a = &self.access;
         let wal = *a.wal.lock().unwrap_or_else(|e| e.into_inner());
+        let admitting = a.admitting.get().map_or(0, |s| Self::ADMISSION_LIMIT - s.available_permits());
         let mut stats = serde_json::json!({
+            "admitting":admitting,
             "readers": a.readers.len(),
             "wal_bytes":wal.map(|s|s.0), "wal_frames":wal.map(|s|s.1),
             "checkpointed_frames":wal.map(|s|s.2),"wal_sample_ms":wal.map(|s|s.3.elapsed().as_millis() as u64),
@@ -239,6 +294,7 @@ impl Db {
             "max_queue_wait_us": a.queue_wait.load(Relaxed), "max_transaction_us": a.longest_transaction.load(Relaxed)
         });
         stats.as_object_mut().unwrap().append(a.gate.stats().as_object_mut().unwrap());
+        stats["pending"] = serde_json::json!(stats["pending"].as_u64().unwrap_or_default() + admitting as u64);
         stats
     }
 }
