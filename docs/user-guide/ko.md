@@ -1468,3 +1468,6 @@ OpenAI 호환 제공자 주소가 `https://openrouter.ai/api/v1`이면 제공자
 `healix task show 작업_ID`로 확인합니다. SDK에서는 `HealixError.requestId`를
 보관하고 서버가 `request.status`를 지원하면 `client.requestStatus(id)`를 호출하세요.
 브라우저에 초안이 남아 있어도 작업 중일 수 있습니다. 다시 보내기 전에 세션을 확인하세요.
+
+백업은 진행 중인 대화 파일 정리가 끝날 때까지 잠시 기다립니다.
+계속 사용 중이라고 나오면 정리가 끝난 뒤 백업을 다시 실행하세요.

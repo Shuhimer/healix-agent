@@ -7,6 +7,7 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Let backups wait briefly for a transcript deletion before taking a snapshot.
 - Keep a brief lease lookup from rejecting a current approval or refusal.
 - Avoid a lock inversion between dashboard client lookup and new connections.
 - Bound writer admission before interactive changes, expose request

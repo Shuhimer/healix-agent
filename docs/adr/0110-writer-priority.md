@@ -52,3 +52,10 @@ unavailable, release all partial guards and the empty transaction before
 a short, bounded retry. Each attempt checks the original request and
 live ownership again. A changed request, disconnect or lost lease fails
 closed. Never retry a decision statement, audit insert or commit.
+
+Only acquire the exclusive transcript lock after finding a cleanup
+candidate in the writer transaction. An empty cleanup queue must not
+compete with a backup. A backup gives an ongoing deletion up to one
+second to finish before taking its snapshot, with no database connection
+held while waiting. Other filesystem errors propagate immediately.
+Failure to acquire the lock still prevents an unprotected backup.

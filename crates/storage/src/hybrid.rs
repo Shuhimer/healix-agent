@@ -193,10 +193,19 @@ impl Db {
         if self.path == Path::new(":memory:") {
             return Ok(None);
         }
-        Ok(Some(
-            healix_platform::sys::FileLock::database(&self.path.with_file_name("transcript-cleanup.lock"), true)?
-                .context(healix_core::i18n::Said::new("e.the_daemon_is_busy"))?,
-        ))
+        // Cleanup holds the exclusive pin for one file. Wait before
+        // opening a snapshot, without holding a database connection.
+        use std::time::{Duration, Instant};
+        let path = self.path.with_file_name("transcript-cleanup.lock");
+        let end = Instant::now() + Duration::from_secs(1);
+        loop {
+            if let Some(pin) = healix_platform::sys::FileLock::database(&path, true)? {
+                return Ok(Some(pin));
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            ensure!(!left.is_zero(), healix_core::i18n::Said::new("e.the_daemon_is_busy"));
+            std::thread::sleep(left.min(Duration::from_millis(10)));
+        }
     }
 
     // Delete only after the transaction retiring the references has committed.
@@ -212,6 +221,11 @@ impl Db {
         loop {
             let mut warning = None;
             let more = self.transaction(crate::Class::Maintenance, |c| {
+                let mut next =
+                    c.prepare_cached("SELECT stream FROM transcript_cleanup WHERE stream>?1 ORDER BY stream LIMIT 1")?;
+                let Some(stream) = next.query_row([&cursor], |r| r.get::<_, String>(0)).optional()? else {
+                    return Ok(false);
+                };
                 // A backup holds a shared pin from snapshot to materialization.
                 // Defer cleanup rather than waiting while holding the writer.
                 let _exclusive = if self.path == Path::new(":memory:") {
@@ -225,11 +239,6 @@ impl Db {
                         return Ok(false);
                     };
                     Some(guard)
-                };
-                let mut next =
-                    c.prepare_cached("SELECT stream FROM transcript_cleanup WHERE stream>?1 ORDER BY stream LIMIT 1")?;
-                let Some(stream) = next.query_row([&cursor], |r| r.get::<_, String>(0)).optional()? else {
-                    return Ok(false);
                 };
                 cursor = stream;
                 let (id, session) = cursor.split_once('/').context("invalid stream identifier")?;
@@ -346,6 +355,34 @@ mod tests {
         let path = file(&db);
         db.retention(0, 0, 0)?;
         assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_backup_waits_for_an_in_progress_cleanup_before_copying() -> Result<()> {
+        use std::time::Duration;
+        let dir = tempfile::tempdir()?;
+        let db = open(dir.path());
+        append(&db)?;
+        let dest = dir.path().join("copy.db");
+        let busy =
+            healix_platform::sys::FileLock::database(&db.path().with_file_name("transcript-cleanup.lock"), false)?
+                .unwrap();
+        let target = dest.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let copy = std::thread::spawn(move || {
+            tx.send(()).unwrap();
+            db.backup(&target)
+        });
+        rx.recv_timeout(Duration::from_secs(5))?;
+        std::thread::sleep(Duration::from_millis(50));
+        let early = copy.is_finished();
+        drop(busy);
+        copy.join().unwrap()?;
+        assert!(!early, "backup did not wait for the cleanup pin");
+        let saved = Connection::open(&dest)?;
+        let body: String = saved.query_row("SELECT body FROM messages", [], |r| r.get(0))?;
+        assert_eq!(body, BODY);
         Ok(())
     }
 
