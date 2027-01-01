@@ -236,3 +236,35 @@ test("live activity retains the latest accepted output time per attempt and ends
   push("agent.updated", next, { ...agent, state:"completed" });
   assert.equal(a.rows().find(r => r.id === "a").elapsed, 45000);
 });
+
+test("a grouped notification has one ordered session and cannot carry a decision", async () => {
+  const { Wire } = await import("../web/wire.js");
+  const previousSocket = globalThis.WebSocket, previousLocation = globalThis.location;
+  try {
+    globalThis.location = { protocol: "https:", host: "local.invalid" };
+    globalThis.WebSocket = class {
+      close() { this.closed = true; }
+    };
+    const first = { session: "s", kind: "message.assistant", seq: 4 };
+    const output = { session: "s", kind: "tool.output", seq: 6 };
+    const check = (events, valid = false) => {
+      const got = [];
+      const link = new Wire("", (event, sub) => got.push([sub,event]), () => {});
+      link.socket.onopen();
+      link.socket.onmessage({ data: JSON.stringify({method:"event.batch", params:{sub:"a", events}}) });
+      assert.deepEqual(got, valid ? events.map(e => ["a",e]) : []);
+      assert.equal(!!link.socket.closed, !valid);
+      link.socket.onclose();
+    };
+    check([first, output], true);
+    check([output, first]);
+    check([first, { ...output, session: "elsewhere" }]);
+    check([first, { ...output, kind: "approval.requested" }]);
+    check([first, { ...output, seq: 0 }]);
+    check(Array.from({length:33}, (_,i) => ({ ...first, seq:i+1 })));
+  } finally {
+    globalThis.WebSocket = previousSocket;
+    if (previousLocation === undefined) delete globalThis.location;
+    else globalThis.location = previousLocation;
+  }
+});

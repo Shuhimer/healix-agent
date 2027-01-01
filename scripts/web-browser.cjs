@@ -303,6 +303,11 @@ async function exercise() {
               this.close();
             }
             const message = JSON.parse(data);
+            if (window.legacyReplay && message.result?.capabilities?.includes("event.batch")) {
+              event.stopImmediatePropagation();
+              message.result.capabilities = message.result.capabilities.filter(item => item !== "event.batch");
+              return this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(message) }));
+            }
             if (message.params?.event?.kind === "message.delta") window.streamed++;
             if (window.delivered && ["event.batch", "event"].includes(message.method)) {
               if (message.method === "event.batch") window.batchFrames++;
@@ -377,6 +382,7 @@ async function exercise() {
           if (method === "task.get") window.receipts.push(params.id);
           if (method === "approval.resolve") window.decisions++;
           if (method === "event.subscribe") {
+            window.requestedBatch ||= !!params.batch_events;
             window.subscriptions++;
             this.subscriptions.add(params.sub);
             if (params.filter.kinds?.includes("agent.output")) window.childWatches.set(params.filter.session,params.sub);
@@ -862,10 +868,14 @@ async function exercise() {
     await page.locator("#pictureReplace").click();
     const original = await preview.locator("canvas").evaluate(c => c.toDataURL());
     await (await choose).setFiles({name:"second.png",mimeType:"image/png",buffer:Buffer.from(original.split(",")[1],"base64")});
+    await page.setViewportSize({width:360,height:680});
     await page.locator("#pictureZoom").click();
     await page.locator("#reader canvas").waitFor();
+    assert.equal(await page.locator("#reader canvas").evaluate(c=>c.width), 44);
+    assert.ok(await page.locator("#reader").evaluate(el => el.getBoundingClientRect().width <= 360));
     await page.keyboard.press("Escape");
     await preview.locator('[data-label="pictureRemove"]').click();
+    await page.setViewportSize({width:1340,height:860});
     await preview.waitFor({state:"hidden"});
     await insertPicture(false, "image/png");
     await preview.waitFor();
@@ -887,10 +897,14 @@ async function exercise() {
     await send("edit once");
     await deny.waitFor();
     await decision.locator("time").waitFor();
+    await page.setViewportSize({width:360,height:400});
+    await deny.scrollIntoViewIfNeeded();
+    assert.ok(await deny.evaluate(b => b.getBoundingClientRect().bottom <= 401));
     await decision.locator(".expand-text").first().click();
     await page.locator("#reader pre").filter({hasText:"approved text"}).waitFor();
     await page.keyboard.press("Escape");
     assert.ok(await approve.isDisabled(), "Returning to an approval rearms the reading pause");
+    await page.setViewportSize({width:1340,height:860});
     // The inbox only takes the operator to the decision, including in a hidden tab.
     const decisionsBefore = await page.evaluate(() => window.decisions);
     await session("release-notes").click();
@@ -1210,11 +1224,15 @@ async function exercise() {
     await page.setViewportSize({ width: 360, height: 780 });
     assert.ok(await inspector.evaluate(el => el.getBoundingClientRect().right <= 360));
     await page.setViewportSize({ width: 1340, height: 860 });
-    const childRun = {id:"child-detail",run_id:"trial",role:"Test helper",state:"running"};
+    const childRun = {id:"child-detail",run_id:"trial",role:"Test helper",state:"running",
+      started_at:new Date(Date.now()-5000).toISOString()};
     await page.waitForFunction(sid => window.childWatches.has(sid),active.id);
     await arrive("agent.updated",childRun);
     const liveChild = inspector.locator("section details").filter({ hasText: "Test helper" });
     await liveChild.locator("summary").click();
+    const initialAge = await liveChild.locator("summary small").textContent();
+    assert.ok(parseInt(initialAge,10) >= 5);
+    await until(async () => initialAge !== await liveChild.locator("summary small").textContent(), "child clock advances");
     await arrive("agent.output",{...childRun,revision:2,text:"<script>trial()</script> live"});
     await arrive("agent.output",{...childRun,revision:1,text:"stale"});
     await liveChild.getByText("<script>trial()</script> live").waitFor();
@@ -1498,6 +1516,8 @@ async function exercise() {
     assert.equal((await page.context().cookies()).length, 0);
     console.log("Logout and storage checks passed.");
 
+    // Verify an older hello still uses individual event frames.
+    await page.evaluate(() => { window.legacyReplay = true; window.requestedBatch = false; });
     // Even a connection the gateway authenticates cannot restore tabs on a
     // different server. Simulate only the changed server hello.
     await page.locator("#code").fill(run("web", "login").code);
@@ -1505,6 +1525,7 @@ async function exercise() {
     await page.locator("#new").waitFor();
     await session("migration-plan").click();
     await ready();
+    assert.equal(await page.evaluate(() => window.requestedBatch), false);
     const subscriptions = await page.evaluate(() => {
       window.foreign = true;
       window.connection.close();

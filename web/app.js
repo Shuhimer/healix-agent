@@ -609,8 +609,9 @@ $("closeDone").onclick = guarded(async () => {
   const socket = link;
   control.disabled = true;
   try {
+    await reload();
     for (const [id, view] of [...tabs]) {
-      if (!online || socket !== link) break;
+      if (!online || socket !== link || stale) break;
       if (!id || tabs.get(id) !== view || desk.pinned(id) || view.dirty() || view.summary()?.tasks ||
           view.summary()?.approvals || view.attention()?.status !== "" || view.outcome() !== "completed") continue;
       await closeTab(id);
@@ -1502,7 +1503,13 @@ function pane(sid, summary, watch = false) {
     budget: () => Math.floor(12000 / Math.max(1, tabs.size)),
     // The mounted window is bounded independently. Retire its rows only
     // during a paint, so evictions cannot blank a pane between two frames.
-    evict() { trimmed = true; },
+    evict(gone) {
+      if (!visible && !reading?.rows.includes(gone)) {
+        mounted.get(gone)?.remove();
+        mounted.delete(gone);
+      }
+      trimmed = true;
+    },
   });
   function resetFeed() {
     reset();
@@ -1647,7 +1654,14 @@ function pane(sid, summary, watch = false) {
       }
       r.changed = false;
       mounted.set(r, el);
-      if (previous) previous.replaceWith(el);
+      if (previous) {
+        // Preserve deliberate expansion while a streamed code block grows.
+        const folded = el.querySelectorAll(".long-code");
+        previous.querySelectorAll(".long-code").forEach((part, index) => {
+          if (part.open && folded[index]) folded[index].open = true;
+        });
+        previous.replaceWith(el);
+      }
       else frag.append(el);
     }
     feed.append(frag);
@@ -1788,7 +1802,7 @@ function pane(sid, summary, watch = false) {
     if (key !== epoch) return;
     current = a.session;
     outcome = current.last_task_state || "";
-    control = a.mode === "interactive";
+    control = !observe && a.mode === "interactive";
     observe = !control;
     preferred = a.while_busy !== "queue" && hello.capabilities.includes("tasks.join") ? "join" : "queue";
     choice.value = preferred;
