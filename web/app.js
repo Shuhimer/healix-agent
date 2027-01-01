@@ -92,6 +92,9 @@ $("files").onclose = () => {
 let live = new Map(),
   recent = [],
   recentAt = 0,
+  historyQuery = "",
+  historyCursor = null,
+  searchTimer,
   pageSize = 100,
   generation = 0,
   pendingList = 0,
@@ -111,9 +114,10 @@ function list() {
   const scope = $("scope").value;
   const entries = sessions.filter((s) => {
     if (scope !== "all" && (scope === "live" ? !live.has(s.id) : scope !== group(s))) return false;
-    return !term || (s.name + " " + s.workspace + " " + s.id).toLocaleLowerCase().includes(term);
+    return !term || [s.name, s.title, s.workspace, s.id].some(value => value?.toLocaleLowerCase().includes(term));
   });
-  $("count").textContent = entries.length;
+  const moreHistory = scope === "all" && historyQuery === $("search").value && historyCursor;
+  $("count").textContent = entries.length + (moreHistory ? "+" : "");
   const coverage = !online || stale
     ? t("stale")
     : hello.capabilities.includes("live_sessions")
@@ -154,12 +158,23 @@ function list() {
       restore = focusedItem.classList.contains("watch") ? row.lastElementChild : item;
     frag.append(row);
   }
-  if (entries.length > pageSize) {
-    const more = button(t("more"), () => {
-      pageSize += 100;
-      list();
-      $("sessions").querySelectorAll(".session")[pageSize - 100]?.focus();
-    }, "more");
+  if (entries.length > pageSize || moreHistory) {
+    const more = button(t("more"), guarded(async () => {
+      const count = Math.min(pageSize, entries.length);
+      if (entries.length > pageSize) {
+        pageSize += 100;
+        list();
+      } else if (online && moreHistory) {
+        more.disabled = true;
+        try {
+          await reload(true, moreHistory);
+        } finally {
+          more.disabled = false;
+        }
+      }
+      if ($("sessions").contains(document.activeElement))
+        $("sessions").querySelectorAll(".session")[count]?.focus();
+    }), "more");
     if (focusedItem?.classList.contains("more")) restore = more;
     frag.append(more);
   }
@@ -170,20 +185,39 @@ $("scope").onchange = $("search").oninput = () => {
   pageSize = 100;
   $("sessions").scrollTop = 0;
   list();
+  clearTimeout(searchTimer);
+  if (hello?.capabilities.includes("session_pages") && $("scope").value === "all") {
+    // Typing filters known sessions immediately, then searches older history.
+    searchTimer = setTimeout(() => { if (online) guarded(reload)(); }, 160);
+  }
 };
-async function reload(full = true) {
+async function reload(full = true, cursor) {
   const socket = link,
     key = ++generation;
   pendingList++;
+  const revisions = new Map([...tabs.values()].map(view => [view, view.revision()]));
   const supported = hello.capabilities.includes("live_sessions");
   try {
     const next = supported ? await socket.live() : new Map();
     if (socket !== link || !online || key !== generation) return;
     const removed = [...live.keys()].some((id) => !next.has(id));
+    const paged = hello.capabilities.includes("session_pages");
+    const query = $("search").value;
+    if (cursor && (historyQuery !== query || historyCursor !== cursor)) return;
     if (full || !supported || removed || Date.now() - recentAt >= 15000) {
-      const rows = await socket.list();
-      if (socket !== link || !online || key !== generation) return;
-      recent = rows.filter((s) => s.state !== "archived");
+      const page = paged ? await socket.history(query, cursor) : { rows: await socket.list() };
+      if (socket !== link || !online || key !== generation || query !== $("search").value) return;
+      const rows = page.rows.filter((s) => s.state !== "archived");
+      // A refresh replaces the first page. Retain explicitly loaded history
+      // across live polls and deduplicate sessions that moved past the cursor.
+      if (cursor) pageSize += 100;
+      const retain = !cursor && page.next_cursor && historyQuery === query && pageSize > 100;
+      const ordered = cursor ? [...recent, ...rows] : retain ? [...rows, ...recent] : rows;
+      const merged = new Map();
+      for (const row of ordered) if (!merged.has(row.id)) merged.set(row.id, row);
+      recent = [...merged.values()];
+      if (!retain) historyCursor = page.next_cursor;
+      historyQuery = query;
       recentAt = Date.now();
     }
     live = next;
@@ -198,7 +232,7 @@ async function reload(full = true) {
     );
     sessions = [...rows, ...recent.filter((s) => !live.has(s.id))];
     stale = false;
-    for (const view of tabs.values()) view.refresh(sessions.find((s) => s.id === view.id));
+    for (const view of tabs.values()) view.refresh(sessions.find((s) => s.id === view.id), revisions.get(view));
     list();
     status();
   } catch (err) {
@@ -323,7 +357,10 @@ function space() {
 async function attach(id, watch = false) {
   if (!online || !id || closing.has(id)) return;
   menu(false);
-  if (tabs.has(id)) return focus(id);
+  if (tabs.has(id)) {
+    focus(id);
+    return tabs.get(id).retry();
+  }
   if (!space()) return;
   tabs.get("")?.dispose();
   tabs.delete("");
@@ -337,11 +374,7 @@ async function attach(id, watch = false) {
   focus(id);
   translate();
   view.refresh(view.summary());
-  try {
-    await view.join();
-  } catch (err) {
-    if (online && tabs.get(id) === view) view.notice(err.message || t("unknown"));
-  }
+  await view.join();
 }
 async function closeTab(id) {
   const view = tabs.get(id);
@@ -376,6 +409,9 @@ function clearTabs() {
   tabs.clear();
   sessions = [];
   recent = [];
+  historyCursor = null;
+  historyQuery = "";
+  clearTimeout(searchTimer);
   live.clear();
   mode = "";
   $("scope").value = "all";
@@ -426,6 +462,9 @@ function pane(sid, summary, watch = false) {
     waiting = [],
     question,
     attached = false,
+    joining = false,
+    failed = false,
+    controlRevision = 0,
     epoch = 0,
     delivery = {},
     composing = false;
@@ -435,7 +474,10 @@ function pane(sid, summary, watch = false) {
     choice = $("busyChoice"),
     decision = $("decision");
   scroll.onscroll = () => {
-    if (visible) savedTop = scroll.scrollTop;
+    if (visible) {
+      savedTop = scroll.scrollTop;
+      $("latest").hidden = !reading && nearBottom();
+    }
   };
   function canAct() {
     return !disposed && visible && online && attached && control && !!sid && hello?.role === "operator";
@@ -787,7 +829,8 @@ function pane(sid, summary, watch = false) {
     $("access").firstElementChild.textContent =
       t("readonly") + (current?.controller ? " · " + t("controller") + " " + current.controller : "");
     $("take").hidden = hello?.role !== "operator";
-    $("changes").disabled = !online || !sid;
+    $("changes").disabled = !online || !sid || !attached;
+    $("retryTab").hidden = !online || !failed || joining;
     $("bottom").hidden = !sid;
     draft.disabled = view;
     draft.readOnly = !!delivery.pending;
@@ -804,7 +847,7 @@ function pane(sid, summary, watch = false) {
     }
     draft.placeholder = t(active && choice.value === "join" ? "join" : "message");
     $("activity").textContent = t(
-      view ? "readonly" : question || waiting.length ? "waiting" : active ? "busy" : "idle",
+      !attached ? connectionState() : view ? "readonly" : question || waiting.length ? "waiting" : active ? "busy" : "idle",
     );
     pickerSettings.sync();
     $("title").textContent = current?.name || t("select");
@@ -1113,15 +1156,23 @@ function pane(sid, summary, watch = false) {
 
   // Each pane owns its DOM and schedules at most one render per frame.
   const mounted = new Map();
+  // Only one historical page per pane is retained outside the rolling
+  // timeline. New events keep arriving without pushing the reader ahead.
+  const limit = 140;
   let frame = 0,
+    burst = 0,
+    painted = 0,
     trimmed = false,
-    limit = 140;
+    reading = null,
+    bookmark = null;
   const { records, push, reset, trim } = timeline({
     t,
     budget: () => Math.floor(12000 / Math.max(1, tabs.size)),
     evict(gone) {
-      mounted.get(gone)?.remove();
-      mounted.delete(gone);
+      if (!reading?.rows.includes(gone)) {
+        mounted.get(gone)?.remove();
+        mounted.delete(gone);
+      }
       trimmed = true;
     },
   });
@@ -1129,21 +1180,105 @@ function pane(sid, summary, watch = false) {
     reset();
     mounted.clear();
     trimmed = false;
-    limit = 140;
     last = 0;
     cancelAnimationFrame(frame);
     frame = 0;
     feed.replaceChildren();
   }
+  function nearBottom() {
+    return scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 90;
+  }
+  function remember() {
+    if (!mounted.size || !visible) return;
+    const top = scroll.getBoundingClientRect().top;
+    const rows = reading?.rows ?? [...mounted.keys()];
+    const anchor = rows.find(r => mounted.get(r)?.getBoundingClientRect().bottom > top);
+    const expanded = rows.filter(r => r.seq && mounted.get(r)?.open).map(r => r.seq);
+    bookmark = {
+      seq: anchor?.seq,
+      offset: anchor ? mounted.get(anchor).getBoundingClientRect().top - top : 0,
+      follow: !reading && nearBottom(),
+      expanded,
+      fallback: { rows, more: trimmed || records.length > limit },
+    };
+  }
+  function restorePosition() {
+    if (!bookmark) {
+      scroll.scrollTop = savedTop ?? scroll.scrollHeight;
+      return;
+    }
+    const at = bookmark;
+    bookmark = null;
+    let anchor;
+    for (const [row, el] of mounted) {
+      if (at.expanded.includes(row.seq) && row.kind === "tool") el.open = true;
+      if (row.seq && row.seq === at.seq) anchor = el;
+    }
+    if (at.follow) scroll.scrollTop = scroll.scrollHeight;
+    else if (anchor) scroll.scrollTop += anchor.getBoundingClientRect().top - scroll.getBoundingClientRect().top - at.offset;
+    else scroll.scrollTop = savedTop ?? scroll.scrollHeight;
+  }
+  function showPage(page) {
+    reading = page;
+    bookmark = null;
+    mounted.clear();
+    feed.replaceChildren();
+    render();
+    scroll.scrollTop = scroll.scrollHeight;
+  }
+  $("latest").onclick = () => showPage(null);
+  async function earlier() {
+    const before = $("older");
+    if (!online || !attached || !before || before.disabled) return;
+    const first = reading?.rows[0] ?? records[Math.max(0, records.length - limit)];
+    const i = records.indexOf(first);
+    if (i > 0) {
+      showPage({ rows: records.slice(Math.max(0, i - limit), i), more: trimmed || i > limit });
+      return;
+    }
+    if (!first?.seq) return;
+    before.disabled = true;
+    const key = epoch, page = reading;
+    try {
+      // Go beyond the in-memory budget using a bounded page of finished
+      // messages. Never feed historical events into live decision handlers.
+      const events = await link.call("event.query", {
+        filter: { session: sid, kinds: ["message.user", "message.assistant", "task.failed", "shell.completed", "tool.completed", "tool.failed"] },
+        before: first.seq, limit: 40,
+      });
+      if (key !== epoch || reading !== page || !visible) return;
+      const past = timeline({ t, budget: () => limit });
+      for (const e of events)
+        if (e.session === sid && e.seq < first.seq) past.push(e.kind, e.payload || {}, e.seq);
+      if (past.records.length) showPage({ rows: past.records, more: events.length === 40 });
+      else {
+        if (reading) reading.more = false;
+        else trimmed = false;
+        before.remove();
+      }
+    } finally {
+      before.disabled = false;
+    }
+  }
+  // Several panes can receive thousands of stored messages together. Replay
+  // every event, but avoid rebuilding the same window on every frame during
+  // a burst. Interactive decisions and status changes bypass this delay.
+  function paintFeed(now) {
+    if (burst >= 24 && now - painted < 120) frame = requestAnimationFrame(paintFeed);
+    else render();
+  }
   function render() {
-    frame = 0;
-    const bottom = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 90;
-    if (!records.length) {
+    cancelAnimationFrame(frame);
+    frame = burst = 0;
+    painted = performance.now();
+    const bottom = !reading && nearBottom();
+    $("latest").hidden = !reading && bottom;
+    if (!records.length && !reading) {
       empty();
       return;
     }
     feed.querySelector(".empty")?.remove();
-    const visible = records.slice(-limit),
+    const visible = reading?.rows ?? records.slice(-limit),
       keep = new Set(visible);
     for (const [row, el] of mounted)
       if (!keep.has(row)) {
@@ -1179,23 +1314,23 @@ function pane(sid, summary, watch = false) {
       else frag.append(el);
     }
     feed.append(frag);
-    if (records.length > limit && !$("older")) {
-      const before = button(t("older"), () => {
-        const y = scroll.scrollHeight;
-        limit += 140;
-        mounted.clear();
-        feed.replaceChildren();
-        render();
-        scroll.scrollTop += scroll.scrollHeight - y;
-      });
+    if ((reading ? reading.more : trimmed || records.length > limit) && !$("older")) {
+      const before = button(t("older"), guarded(earlier));
       bind(before, "older");
       feed.prepend(before);
-    } else if (trimmed && records.length <= limit && !$("recent")) {
-      const note = node("small", "", t("recent"));
-      bind(note, "recent");
-      feed.prepend(note);
     }
     if (bottom) scroll.scrollTop = scroll.scrollHeight;
+  }
+  function relinquish(controller) {
+    controlRevision++;
+    pickerSettings.close();
+    cancelReview();
+    commands.reset();
+    control = false;
+    observe = true;
+    current.controller = controller;
+    drawChoice();
+    sync();
   }
   function event(e, snapshot = false) {
     if (e.session !== sid || (e.seq && e.seq <= last)) return;
@@ -1206,22 +1341,15 @@ function pane(sid, summary, watch = false) {
       if (e.kind === "command.finished") stopping.delete("c:" + p.attempt_id);
       if (e.kind === "agent.updated" && p.state !== "running") stopping.delete("a:" + p.run_id);
     }
-    push(e.kind, p);
+    push(e.kind, p, e.seq);
     if (snapshot) return;
     if (e.kind === "approval.scope_ended") {
       current.auto_approve = null;
       sync();
     }
-    if (e.kind === "client.control") {
-      pickerSettings.close();
-      cancelReview();
-      commands.reset();
-      control = p.client === hello.client_id;
-      observe = !control;
-      current.controller = p.controller;
-      drawChoice();
-      sync();
-    }
+    // A control loss may be transient (seq zero). It still invalidates a
+    // pending takeover. Only attach or an explicit takeover can grant control.
+    if (e.kind === "client.control" && p.client !== hello.client_id) relinquish(p.controller);
     if (e.kind === "approval.requested" && p.id && !waiting.some((x) => x.id === p.id)) {
       waiting.push(p);
       drawChoice();
@@ -1258,17 +1386,40 @@ function pane(sid, summary, watch = false) {
       clearTimeout(refresh);
       refresh = setTimeout(guarded(reload), 180);
     }
-    if (visible && !frame) frame = requestAnimationFrame(render);
+    if (visible && !reading) {
+      burst++;
+      if (!frame) frame = requestAnimationFrame(paintFeed);
+    }
     if (!visible && !unread && ["message.assistant", "task.failed", "task.completed"].includes(e.kind)) {
       unread = true;
       scheduleTabs();
     }
   }
+  function connectionState() {
+    return failed ? "attachFailed" : joining ? "attaching" : "disconnected";
+  }
+  $("retryTab").onclick = () => join();
   async function join() {
-    if (!sid || !online || disposed) return;
-    const socket = link,
-      key = ++epoch;
+    if (!sid || !online || disposed || joining || attached) return;
+    const socket = link, key = ++epoch;
+    joining = true;
+    failed = false;
     notice();
+    sync();
+    try {
+      await restore(socket, key);
+    } catch (err) {
+      if (key !== epoch || socket !== link || !online) return;
+      failed = true;
+      notice(err.message || t("unavailableTab"));
+    } finally {
+      if (key === epoch) {
+        joining = false;
+        sync();
+      }
+    }
+  }
+  async function restore(socket, key) {
     const a = await socket.call("session.attach", {
       session: sid,
       mode: observe ? "read_only" : "interactive",
@@ -1286,6 +1437,7 @@ function pane(sid, summary, watch = false) {
       ["running", "waiting_for_input", "waiting_for_approval"].includes(row.state))?.id ?? "");
     waiting = a.approvals || [];
     question = a.question;
+    remember();
     resetFeed();
     activity.reset(hello.server_id);
     stopping.clear();
@@ -1294,12 +1446,16 @@ function pane(sid, summary, watch = false) {
     trimmed = !!a.events_left_out || a.events.length >= 5000;
     for (const item of a.events) event(item, true);
     activity.agents(a.agents || []);
+    // A fresh tail may have moved past the message that was on screen.
+    // Retain just that one page until the reader asks for the latest.
+    if (!reading && bookmark?.seq && !bookmark.follow && !records.slice(-limit).some(r => r.seq === bookmark.seq))
+      reading = bookmark.fallback;
     last = a.seq;
     list();
     if (visible) render();
     drawChoice();
     sync();
-    scroll.scrollTop = scroll.scrollHeight;
+    if (visible) restorePosition();
     sub = crypto.randomUUID();
     try {
       await socket.call("event.subscribe", { sub, filter: { session: sid, exclude: ["command.output","agent.output"] }, after: a.seq });
@@ -1311,15 +1467,17 @@ function pane(sid, summary, watch = false) {
     if (delivery.uncertain) await checkReceipt(socket, delivery);
     if (key !== epoch) return;
     attached = true;
+    controlRevision++;
     subscribeActivity();
     drawChoice();
     sync();
   }
   $("take").onclick = guarded(async () => {
     if (!online || !attached || !sid || !confirm(t("confirm"))) return;
-    const key = epoch;
+    const key = epoch, before = controlRevision;
     await link.call("session.control", { session: sid, takeover: true }, true);
-    if (key === epoch) {
+    if (key === epoch && before === controlRevision) {
+      controlRevision++;
       observe = false;
       control = true;
       drawChoice();
@@ -1454,6 +1612,10 @@ function pane(sid, summary, watch = false) {
     const socket = link, key = epoch;
     const attempt = (delivery = { pending: true, input: draft.value, session: sid, task: "tsk_" + request });
     let submitting = false;
+    if (reading) showPage(null);
+    const pending = setTimeout(() => {
+      if (attempt === delivery && attempt.pending && key === epoch) $("submitProgress").hidden = false;
+    }, 1500);
     notice();
     sync();
     draft.focus();
@@ -1478,13 +1640,16 @@ function pane(sid, summary, watch = false) {
     } catch (err) {
       if (!submitting || err.refused) {
         attempt.input = "";
-        if (attempt === delivery) notice(err.message || t("unknown"));
+        if (attempt === delivery) notice(/database (?:table )?is locked|SQLITE_BUSY/i.test(err.message)
+          ? t("storageBusy") : err.message || t("unknown"));
       } else {
         attempt.uncertain = true;
         if (online && socket === link) await checkReceipt(socket, attempt);
       }
       return false;
     } finally {
+      clearTimeout(pending);
+      if (attempt === delivery) $("submitProgress").hidden = true;
       attempt.pending = false;
       if (!submitting) attempt.input = "";
       if (attempt === delivery) {
@@ -1509,7 +1674,8 @@ function pane(sid, summary, watch = false) {
     activity.offline();
     detailRows.clear();
     listBox.replaceChildren();
-    attached = control = false;
+    $("submitProgress").hidden = true;
+    joining = failed = attached = control = false;
     epoch++;
     sub = "";
     commands.reset();
@@ -1522,6 +1688,7 @@ function pane(sid, summary, watch = false) {
     id: sid,
     element,
     join,
+    retry: () => failed && join(),
     disconnect,
     notice,
     rearm,
@@ -1536,12 +1703,15 @@ function pane(sid, summary, watch = false) {
       approvals: waiting.length + Number(!!question),
       readonly: !control,
       state: (current?.auto_approve ? t("auto") + " · " : "") + t(
-        !attached ? "disconnected" : waiting.length || question ? "waiting" : active ? "busy" : "idle",
+        !attached ? connectionState() : waiting.length || question ? "waiting" : active ? "busy" : "idle",
       ),
     }),
-    refresh(row) {
+    revision: () => controlRevision,
+    refresh(row, revision) {
       if (row) {
         current = row;
+        if (attached && control && revision === controlRevision && row.controlled_by_me === false)
+          return relinquish(row.controller);
         // A list read can predate the latest event and cannot identify the
         // task. Once attached, trust the snapshot and the ordered event feed.
         if (!attached) active = working(row);
@@ -1551,7 +1721,7 @@ function pane(sid, summary, watch = false) {
     translate() {
       commands.reset();
       drawChoice();
-      if (!records.length) empty();
+      if (!records.length && !reading) empty();
       sync();
     },
     receive(id, e) {
@@ -1567,7 +1737,7 @@ function pane(sid, summary, watch = false) {
       if (next) {
         unread = false;
         render();
-        scroll.scrollTop = savedTop ?? scroll.scrollHeight;
+        restorePosition();
       } else {
         cancelAnimationFrame(frame);
         frame = 0;
@@ -1692,13 +1862,9 @@ function connect() {
         while (pending.length && socket === link && online) {
           const tab = pending.shift();
           if (!tab.id) tab.translate();
-          else if (sessions.some((s) => s.id === tab.id)) {
-            try {
-              await tab.join();
-            } catch (e) {
-              if (socket === link && online) tab.notice(e.message || t("unknown"));
-            }
-          } else tab.notice(t("unavailableTab"));
+          // A search filter or a page boundary must never decide which
+          // already-open tabs can reattach to this same daemon.
+          else await tab.join();
         }
       }
       await Promise.all([resume(), resume()]);

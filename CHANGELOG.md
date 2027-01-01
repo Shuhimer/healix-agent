@@ -7,6 +7,9 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Retry a failed browser tab without submitting a prompt. Keep the reading
+  position on reconnect, page through older messages and search session
+  history on the daemon. Show delayed submissions and storage contention.
 - Show the workspace folder in chat titles, keep child timers advancing,
   and omit uncertain line counts. Render italics and visible link destinations
   in styled replies. Restore Ctrl+Z and fg for eligible npm launches.
