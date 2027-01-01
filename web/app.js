@@ -472,6 +472,9 @@ window.addEventListener("beforeunload", (e) => {
     e.returnValue = true;
   }
 });
+// A frame timestamp is shared across all panes. Stagger large replays,
+// but let a pane catch up after 240 ms even on a slow display.
+let paintedBurstAt = -1;
 function pane(sid, summary, watch = false) {
   const element = template.cloneNode(true);
   element.dataset.session = sid;
@@ -1371,8 +1374,14 @@ function pane(sid, summary, watch = false) {
   // every event, but avoid rebuilding the same window on every frame during
   // a burst. Interactive decisions and status changes bypass this delay.
   function paintFeed(now) {
-    if (burst >= 24 && now - painted < 120) frame = requestAnimationFrame(paintFeed);
-    else render();
+    if (burst >= 24) {
+      if (now - painted < 120 || (paintedBurstAt === now && now - painted < 240)) {
+        frame = requestAnimationFrame(paintFeed);
+        return;
+      }
+      paintedBurstAt = now;
+    }
+    render();
   }
   function render() {
     cancelAnimationFrame(frame);
