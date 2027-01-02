@@ -297,7 +297,7 @@ pub fn assess_exec(a: &Value, c: &ToolCtx) -> Assessment {
 /// what became of the files. `found`: Windows finds the program as we do.
 fn exec_with(a: &Value, c: &ToolCtx, waits: bool, found: bool) -> Assessment {
     let (prog, args) = (s(a, "program"), strings(a, "args"));
-    let shown = std::iter::once(prog.to_string()).chain(args.iter().map(|x| quote(x))).collect::<Vec<_>>().join(" ");
+    let shown = program_line(prog, &args);
     let words = std::iter::once(prog).chain(args.iter().map(String::as_str)).map(Word::plain).collect();
     let read = Script { commands: vec![words], ..Default::default() };
     let v = with_input(a, &read, classifier(c).argv(prog, &args));
@@ -335,6 +335,10 @@ fn with_input(a: &Value, read: &Script, v: (Risk, String)) -> (Risk, String) {
 
 fn has_env(a: &Value) -> bool {
     a["env"].as_object().is_some_and(|e| !e.is_empty())
+}
+
+fn program_line(program: &str, args: &[String]) -> String {
+    std::iter::once(program.to_string()).chain(args.iter().map(|x| quote(x))).collect::<Vec<_>>().join(" ")
 }
 
 pub fn quote(x: &str) -> String {
@@ -559,7 +563,7 @@ pub(crate) async fn run(
         Some(crate::ui::Handoff { foreground: Foreground::new(&run, &spec)?, assessment: std::sync::Arc::new(a) })
     });
     let ticket = handoff.as_ref().map(|h| h.foreground.clone());
-    let watch = c.ui.command(&c.call_id, tool, summary, c.cancel.clone(), handoff);
+    let watch = c.ui.command(&c.call_id, tool, summary, run.pid, c.cancel.clone(), handoff);
     let (stdout, out) = tokio::sync::mpsc::channel(64);
     let (stderr, err) = tokio::sync::mpsc::channel(64);
     let forward = |mut rx: tokio::sync::mpsc::Receiver<healix_platform::exec::Part>, stderr| {
@@ -667,7 +671,8 @@ pub fn tools() -> Vec<Tool> {
         .assess(|a, c| exec_with(a, c, true, true))
         .run(|a, c| async move {
             let spec = prepare(&a, &c, ExecSpec::new(s(&a, "program"), strings(&a, "args")))?;
-            run(&c, spec, "exec", s(&a, "program"), Some(&a)).await
+            let shown = program_line(&spec.program, &spec.args);
+            run(&c, spec, "exec", &shown, Some(&a)).await
         }),
         Tool::new(
             "execution", "shell", "Run a command line in a shell, for pipes and other shell features.",

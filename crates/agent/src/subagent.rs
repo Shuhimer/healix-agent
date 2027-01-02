@@ -137,6 +137,7 @@ impl Ui for ChildUi {
         _call: &str,
         _tool: &str,
         _summary: &str,
+        _pid: u32,
         _cancel: CancellationToken,
         _handoff: Option<crate::ui::Handoff>,
     ) -> Option<Arc<dyn crate::ui::CommandWatch>> {

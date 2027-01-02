@@ -532,6 +532,18 @@ and `effort_default` for the current model (null when unavailable).
 The provider can negotiate a lower value on one request. Neither field
 promises that the provider accepted a particular level.
 
+### Foreground commands after recovery
+
+Servers advertising `task.stop_command` can add `interrupted_commands` to
+`task.get` for an interrupted task. Each row has a server command `id`,
+`pid`, masked `command` and `state` (`running`, `gone` or `unknown`). These are
+observations, never exit statuses. Older events may lack process metadata.
+From a non-browser operator client of the owning account, send
+`task.stop_command` with the task `id`, `command` set to the command ID and
+a fresh `request_id`. The server checks session control and process identity
+again. A reply with `requested: true` and the PID acknowledges only a signal
+request. Never automatically retry it or replay the original command.
+
 ### Optional live activity
 
 Check hello capabilities. With `command.stop`, read `command.active` with

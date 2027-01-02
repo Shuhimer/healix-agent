@@ -5,6 +5,11 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Inspect a foreground command left by a killed daemon or standalone run
+  with `healix task show ID` and request a stop after identity checks.
+
 ## [0.1.9] - 2027-01-02
 
 ### Changed

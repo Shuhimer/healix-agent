@@ -1,5 +1,6 @@
 //! Prompts as durable tasks: queueing, dispatching, running, recovery.
 mod events;
+mod foreground;
 mod recovery;
 
 use crate::server::{LEASE, Mode, Reply, Server, lock};
@@ -414,6 +415,15 @@ impl Server {
     pub fn task(&self, id: &str) -> Result<Value> {
         let row = self.task_row(id)?;
         let mut t = self.task_json(&row);
+        if t["state"] == "interrupted" {
+            let commands = self.interrupted_commands(
+                t["id"].as_str().unwrap_or_default(),
+                t["attempt"].as_i64().unwrap_or_default(),
+            )?;
+            if !commands.is_empty() {
+                t["interrupted_commands"] = json!(commands);
+            }
+        }
         if finished(row["state"].as_str().unwrap_or("")) {
             self.left_over(&mut t);
         }
@@ -1083,7 +1093,7 @@ impl Server {
                 me.gone(&info.id, &id);
                 return;
             }
-            let ui = Arc::new(HubUi::new(&me, &info.id, &id));
+            let ui = Arc::new(HubUi::new(&me, &info.id, &id, row["attempt"].as_i64().unwrap_or_default()));
             // A separate task, so that a panic ends this turn and not the server.
             let (rt, s, u, c) = (me.rt.clone(), session, ui.clone(), cancel.clone());
             let (server, task) = (me.clone(), id.clone());
@@ -1544,7 +1554,9 @@ impl Server {
             };
             let attempt = t["attempt"].as_i64().unwrap_or_default();
             let uncertain = self.uncertain_path(id, attempt).try_exists().unwrap_or(true);
-            if open > 0 || uncertain {
+            // Safe reads may resume after confirmed exit. Never dispatch while a
+            // command might still be active, even if it was classified as a read.
+            if open > 0 || uncertain || self.interrupted_commands(id, attempt)?.iter().any(|c| c["state"] != "gone") {
                 require_check()?;
             }
             let repaired = match self.rt.sessions.repair_guarded(sid, require_check) {
@@ -1661,7 +1673,7 @@ mod tests {
         let s = Server::start(rt, Options { mode: Mode::Daemon, safe_mode: false }).await.unwrap();
         let cwd = dir.path().to_string_lossy().into_owned();
         let session = s.create_session(CreateSession { cwd, ..Default::default() }).unwrap().id;
-        let ui = HubUi::new(&s, &session, "task");
+        let ui = HubUi::new(&s, &session, "task", 1);
         s.set_state(&session, "running").unwrap();
         let filter = healix_client::Filter { session, kinds: vec!["thinking.".into()], ..Default::default() };
         let mut feed = s.hub.lost(&filter);
@@ -1689,7 +1701,7 @@ mod tests {
         let s = Server::start(rt, Options { mode: Mode::Daemon, safe_mode: false }).await.unwrap();
         let cwd = dir.path().to_string_lossy().into_owned();
         let session = s.create_session(CreateSession { cwd, ..Default::default() }).unwrap().id;
-        let ui = HubUi::new(&s, &session, "task");
+        let ui = HubUi::new(&s, &session, "task", 1);
         let known = "fake-key-delta-canary";
         healix_core::redact::register(known);
         let filter = healix_client::Filter::default();
@@ -1740,7 +1752,7 @@ mod tests {
         let s = Server::start(rt, Options { mode: Mode::Daemon, safe_mode: false }).await.unwrap();
         let cwd = dir.path().to_string_lossy().into_owned();
         let session = s.create_session(CreateSession { cwd, ..Default::default() }).unwrap().id;
-        let ui = HubUi::new(&s, &session, "task");
+        let ui = HubUi::new(&s, &session, "task", 1);
         let filter = healix_client::Filter { session: session.clone(), ..Default::default() };
         let mut live = s.hub.previews();
         for piece in ["first", "next"] {
@@ -1761,7 +1773,7 @@ mod tests {
         let s = Server::start(rt, Options { mode: Mode::Daemon, safe_mode: false }).await.unwrap();
         let cwd = dir.path().to_string_lossy().into_owned();
         let session = s.create_session(CreateSession { cwd, ..Default::default() }).unwrap().id;
-        let ui = HubUi::new(&s, &session, "task");
+        let ui = HubUi::new(&s, &session, "task", 1);
         s.set_state(&session, "running").unwrap();
         for name in ["read", "glob"] {
             ui.event(AgentEvent::ToolStarted {

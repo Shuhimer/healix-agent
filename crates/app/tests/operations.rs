@@ -272,3 +272,105 @@ fn a_starting_daemon_waits_for_the_writer_before_claiming_readiness() {
     assert_eq!(v["starting"], false);
     assert_eq!(v["healthy"], true);
 }
+
+// Run as a command in a temporary workspace, never in a normal test run.
+#[test]
+fn durable_child_probe() {
+    if std::env::var_os("HEALIX_AGENT_CHILD").is_some() && std::path::Path::new("run-probe").exists() {
+        std::fs::write("child-pid", std::process::id().to_string()).unwrap();
+        for _ in 0..600 {
+            if !std::path::Path::new("run-probe").exists() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+#[test]
+fn foreground_command_survives_killed_standalone() {
+    interrupted_command(false);
+}
+
+#[test]
+fn foreground_command_survives_killed_daemon() {
+    interrupted_command(true);
+}
+
+fn interrupted_command(daemon: bool) {
+    let e = Env::new();
+    let helper = std::env::current_exe().unwrap();
+    let script = json!([
+        {"when":"probe","step":0,"tool_calls":[{"name":"exec","arguments":{
+            "program":helper,"args":["--exact","durable_child_probe","DB_PASSWORD=fake-orphan-canary"]}}]},
+        {"when":"","text":"Unexpected continuation"}
+    ]);
+    std::fs::write(e.dir.path().join("script.json"), script.to_string()).unwrap();
+    std::fs::write(e.work().join("run-probe"), "").unwrap();
+    e.ok(&["config", "set", "permissions.allow", r#"["exec"]"#]);
+    let mut owner = if daemon {
+        let owner = e.cmd(&["daemon", "run"]).spawn().unwrap();
+        wait("ready", || e.run(&["daemon", "status"]).status.success().then_some(()));
+        e.ok(&["run", "-C", e.work().to_str().unwrap(), "--background", "probe"]);
+        owner
+    } else {
+        e.cmd(&["--standalone", "run", "probe"]).spawn().unwrap()
+    };
+    let pid: u32 = wait("child running", || {
+        assert!(owner.try_wait().unwrap().is_none(), "owner exited early");
+        std::fs::read_to_string(e.work().join("child-pid")).ok()?.parse().ok()
+    });
+    let identity = healix_platform::host::process_identity(pid).expect("child identity");
+    let db = healix_storage::rusqlite::Connection::open(e.home().join("data/healix.db")).unwrap();
+    let id: String = wait("command started", || {
+        db.query_row("SELECT task_id FROM session_events WHERE kind='command.started'", [], |r| r.get(0)).ok()
+    });
+    owner.kill().unwrap();
+    owner.wait().unwrap();
+    if !daemon {
+        // Move only the dead standalone owner's lease to its expiration.
+        assert_eq!(db.execute("UPDATE locks SET expires_at='2000' WHERE resource LIKE 'session:%'", []).unwrap(), 1);
+    }
+    let alive = || healix_platform::host::process_identity(pid).as_ref() == Some(&identity);
+    if cfg!(windows) {
+        wait("Windows Job Object closed", || healix_platform::host::process_gone(pid).then_some(()));
+    } else {
+        assert!(alive(), "the child outlived its parent");
+    }
+    e.daemon();
+    let t = e.wait_task(&id, "interrupted");
+    assert_eq!(t["recovery"], "requires_verification");
+    let c = &t["interrupted_commands"][0];
+    assert_eq!(c["pid"], pid, "{t}");
+    assert!(c["command"].as_str().unwrap().contains("operations"));
+    assert!(c["command"].as_str().unwrap().contains("durable_child_probe"));
+    assert!(!t.to_string().contains("fake-orphan-canary"));
+    let shown = e.ok(&["task", "show", &id]);
+    assert!(shown.contains(&pid.to_string()) && shown.contains("operations"), "{shown}");
+    let stop = ["task", "stop-command", &id, c["id"].as_str().unwrap()];
+    if cfg!(windows) {
+        assert_ne!(c["state"], "running");
+        assert!(!e.run(&stop).status.success());
+    } else {
+        assert_eq!(c["state"], "running");
+        assert!(alive());
+        assert!(!healix_platform::host::stop_verified(pid, "stale identity"));
+        let origin = e.home().join("data/.command-origin");
+        let original = std::fs::read(&origin).unwrap();
+        std::fs::write(&origin, "0".repeat(64)).unwrap();
+        assert_eq!(e.json(&["task", "show", &id])["interrupted_commands"][0]["state"], "unknown");
+        assert!(!e.run(&stop).status.success());
+        assert!(alive());
+        std::fs::write(&origin, original).unwrap();
+        assert!(!e.run(&["task", "stop-command", &id, "wrong"]).status.success());
+        assert!(alive());
+        e.ok(&stop);
+        wait("explicit stop", || (!alive()).then_some(()));
+        assert!(!e.run(&stop).status.success());
+    }
+    assert_eq!(e.json(&["task", "show", &id])["state"], "interrupted");
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM tool_executions WHERE tool='exec'", [], |r| r.get::<_, u32>(0)).unwrap(),
+        1
+    );
+}

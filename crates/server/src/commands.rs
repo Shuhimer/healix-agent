@@ -159,6 +159,7 @@ pub(crate) struct CommandUi {
     pub session: String,
     pub task: String,
     pub operator: bool,
+    pub task_attempt: i64,
     pub attempt: String,
 }
 
@@ -176,6 +177,7 @@ impl Ui for CommandUi {
         call: &str,
         tool: &str,
         summary: &str,
+        pid: u32,
         cancel: CancellationToken,
         handoff: Option<Handoff>,
     ) -> Option<Arc<dyn CommandWatch>> {
@@ -186,6 +188,10 @@ impl Ui for CommandUi {
         let mut start = ids.clone();
         start["tool"] = json!(tool);
         start["summary"] = json!(text::fit(&redact(&text::strip_ansi(summary)), 500));
+        if !self.operator {
+            start["task_attempt"] = json!(self.task_attempt);
+            server.stamp_process(&mut start, pid);
+        }
         start["operator"] = json!(self.operator);
         start["started_at"] = json!(now());
         start["cancellable"] = json!(true);

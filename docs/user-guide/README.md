@@ -657,6 +657,14 @@ and inspect the affected system. Run `healix task resume ID` only if it is safe 
 continue. A schedule will not retry an interrupted or cancelled task. Its next
 scheduled time is unchanged.
 
+A forced exit can leave a foreground command running. After the daemon
+recovers the task, use `healix task show ID` on the same host. Check the
+PID and masked command. To request a stop, use the command ID shown there
+with `healix task stop-command ID COMMAND_ID`. This rechecks the process.
+HEALIX never sends this request automatically. A request does not prove
+termination. If the state is unknown or no command was recorded, inspect
+the host directly. Windows normally closes the Job Object on exit.
+
 ## Several sessions in one directory
 
 ```sh

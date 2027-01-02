@@ -1186,6 +1186,11 @@ pub enum TaskCmd {
     Cancel {
         id: String,
     },
+    /// Ask an interrupted task's verified command to stop
+    StopCommand {
+        id: String,
+        command: String,
+    },
     /// Submit a failed or cancelled task again
     Retry {
         id: String,

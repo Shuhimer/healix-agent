@@ -451,6 +451,23 @@ pub fn task(t: &Value) -> String {
             s.push_str(&format!("\n\n{}\n{}", bold(&screen().word("label", l)), shown));
         }
     }
+    for command in t["interrupted_commands"].as_array().into_iter().flatten() {
+        let key = match command["state"].as_str() {
+            Some("running") => "ops.interrupted_running",
+            Some("gone") => "ops.interrupted_gone",
+            _ => "ops.interrupted_unknown",
+        };
+        let message = screen().tf(
+            key,
+            &[
+                ("pid", &cell(&command["pid"])),
+                ("command", &cell(&command["command"])),
+                ("task", &cell(&t["id"])),
+                ("id", &cell(&command["id"])),
+            ],
+        );
+        s.push_str(&format!("\n\n{}", yellow(&message)));
+    }
     if let Some(c) = t["children"].as_array().filter(|c| !c.is_empty()) {
         s.push_str(&format!("\n\n{}", bold(&screen().word("label", "Subtasks"))));
         for c in c {
