@@ -45,25 +45,94 @@ function action(parent, key, run) {
   return button;
 }
 
-// Keep the tab order independent of the pane slots. A narrow viewport
-// only hides a slot. Resizing never detaches a session or moves its editor.
+// Leaves are opaque session IDs. Geometry is independent of the stable DOM
+// nodes that own editors, selection, subscriptions and scroll positions.
+const gap = 12;
+const clamp = (n, low, high) => Math.max(low, Math.min(high, n));
+const branch = (axis, a, b, ratio = 0.5) => (!a ? b : !b ? a : { axis, ratio, a, b });
+const leaves = (n) => (!n ? [] : typeof n === "string" ? [n] : [...leaves(n.a), ...leaves(n.b)]);
+function mapTree(n, edit) {
+  return !n || typeof n === "string"
+    ? edit(n)
+    : branch(n.axis, mapTree(n.a, edit), mapTree(n.b, edit), n.ratio);
+}
+function preset([a, b, c, d], mode, x = 0.5, y = 0.5) {
+  if (mode === "single") return a;
+  if (mode === "below") return branch("y", a, b, y);
+  if (mode === "right" || !c) return branch("x", a, b, x);
+  return d
+    ? branch("x", branch("y", a, c, y), branch("y", b, d, y), x)
+    : branch("y", branch("x", a, b, x), c, y);
+}
+function minimum(n) {
+  if (typeof n === "string") return [300, 248];
+  const a = minimum(n.a),
+    b = minimum(n.b);
+  return a.map((size, i) => (n.axis === "xy"[i] ? size + b[i] + gap : Math.max(size, b[i])));
+}
+function savedTree(saved, valid) {
+  const seen = new Set();
+  function parse(n, depth) {
+    if (typeof n === "string") {
+      if (!n || seen.has(n) || seen.size >= 4 || !saved.ids.includes(n)) throw Error();
+      seen.add(n);
+      return valid.has(n) ? n : "";
+    }
+    if (
+      !n ||
+      Object.keys(n).length !== 4 ||
+      depth >= 3 ||
+      !["x", "y"].includes(n.axis) ||
+      !Number.isFinite(n.ratio) ||
+      n.ratio <= 0 ||
+      n.ratio >= 1
+    )
+      throw Error();
+    return branch(n.axis, parse(n.a, depth + 1), parse(n.b, depth + 1), n.ratio);
+  }
+  try {
+    if ("tree" in saved) return parse(saved.tree, 0);
+    if (
+      !["single", "right", "below", "grid"].includes(saved.mode) ||
+      !Array.isArray(saved.slots) ||
+      saved.slots.length > 4
+    )
+      return "";
+    return parse(preset(saved.slots, saved.mode, saved.width, saved.height), 0);
+  } catch {
+    return "";
+  }
+}
+function box(el, x, y, w, h) {
+  Object.assign(el.style, { left: x + "px", top: y + "px", width: w + "px", height: h + "px" });
+}
+
 export function layout(root, t, callbacks) {
   const bar = add(root, "div", "layout-bar");
   const strip = add(bar, "div", "layout-tabs", "tablist");
   const controls = add(bar, "div", "layout-controls");
   const status = add(root, "div", "layout-status", "status");
   const grid = add(root, "div", "layout-panes");
-  const columns = separator(true);
-  const rows = separator(false);
-  const pins = new Set();
-  const entries = new Map();
+  const preview = add(document.body, "div", "layout-drop");
+  preview.hidden = true;
+  const menu = add(document.body, "dialog", "tab-menu");
+  const pins = new Set(),
+    entries = new Map(),
+    dividers = new Map();
+  const phone = matchMedia("(max-width:760px)");
   let tabs = [],
-    slots = [],
+    tree = "",
     shown = [],
     active = "",
     pending = "",
-    mode = "single",
     serial = 0;
+  let sidebar = 272,
+    rail = 0,
+    gesture,
+    resizing,
+    scrollFrame,
+    lastGeometry;
+  const entryFor = (id) => entries.get(tabs.find((tab) => tab.id === id)?.element);
   const buttons = {
     open: action(controls, "open", callbacks.open),
     new: action(controls, "new", callbacks.newSession),
@@ -72,54 +141,45 @@ export function layout(root, t, callbacks) {
       update(tabs, active);
     }),
     grid: action(controls, "grid", () => {
-      slots = [...new Set([...slots, ...pins, ...tabs.map((tab) => tab.id)])].slice(0, 4);
-      pending = "";
-      mode = "grid";
-      equal();
-      draw();
+      const ids = [...new Set([...leaves(tree), ...pins, ...tabs.map((tab) => tab.id)])];
+      setTree(preset(ids, "grid"));
     }),
     right: action(controls, "right", () => split("right")),
     below: action(controls, "below", () => split("below")),
     swap: action(controls, "swap", () => {
-      slots.reverse();
+      const ids = leaves(tree);
+      setTree(mapTree(tree, () => ids.pop()));
+    }),
+    equal: action(controls, "equal", () => {
+      function reset(n) {
+        if (typeof n === "string") return;
+        n.ratio = 0.5;
+        reset(n.a);
+        reset(n.b);
+      }
+      reset(tree);
       draw();
     }),
-    equal: action(controls, "equal", () => { equal(); callbacks.remember(); }),
-    single: action(controls, "single", () => {
-      single();
-      draw();
-    }),
+    single: action(controls, "single", () => setTree(active)),
   };
-  function equal() {
-    columns.resize(0.5);
-    rows.resize(0.5);
-  }
-  function single() {
-    slots = [active];
+  function setTree(next) {
+    tree = next;
     pending = "";
-    mode = "single";
+    draw();
   }
   function split(direction) {
-    const other = slots.find((id) => id !== active) ?? tabs.find((tab) => tab.id !== active)?.id;
+    const ids = leaves(tree);
+    const other = ids.find((id) => id !== active) || tabs.find((tab) => tab.id !== active)?.id;
     if (!other) {
       pending = direction;
       callbacks.open();
       return;
     }
-    if (slots.length !== 2) slots = [active, other];
-    mode = direction;
-    equal();
-    draw();
+    setTree(preset(ids.length === 2 ? ids : [active, other], direction));
   }
   function select(id) {
-    if (pending && id !== active && active) {
-      slots = [active, id];
-      mode = pending;
-      equal();
-    } else if (!slots.includes(id)) {
-      if (mode === "grid" && slots.length < 4) slots.push(id);
-      else slots[Math.max(0, slots.indexOf(active))] = id;
-    }
+    if (pending && id !== active && active) tree = preset([active, id], pending);
+    else if (!leaves(tree).includes(id)) tree = mapTree(tree, (old) => (old === active ? id : old));
     active = id;
     pending = "";
   }
@@ -128,6 +188,222 @@ export function layout(root, t, callbacks) {
     select(id);
     draw();
   }
+
+  function move(id, target, edge) {
+    if (!entryFor(id) || !entryFor(target) || target === id || !leaves(tree).includes(target)) return;
+    const visible = leaves(tree).includes(id);
+    if (edge === "center") {
+      tree = mapTree(tree, (v) => (v === target ? id : v === id ? target : v));
+    } else {
+      if (!visible && leaves(tree).length >= 4) return;
+      const axis = ["left", "right"].includes(edge) ? "x" : "y";
+      const before = ["left", "top"].includes(edge);
+      const next = mapTree(tree, (v) => (v === id ? "" : v));
+      tree = mapTree(next, (v) => (v === target ? branch(axis, before ? id : v, before ? v : id) : v));
+    }
+    pending = "";
+    callbacks.focus(id);
+    announce(edge, id);
+  }
+  function announce(action, id) {
+    status.textContent = t("move" + action) + " · " + entryFor(id).title.textContent;
+  }
+  function reorder(id, index) {
+    const order = tabs.map((t) => t.id).filter((v) => v !== id);
+    if (!entryFor(id)) return;
+    order.splice(clamp(index, 0, order.length), 0, id);
+    callbacks.order(order);
+    const item = entryFor(id);
+    item.group.scrollIntoView({ block: "nearest", inline: "nearest" });
+    status.textContent = item.title.textContent + " · " + (order.indexOf(id) + 1) + " / " + order.length;
+    callbacks.moved();
+  }
+  function tabMenu(id) {
+    if (gesture?.drag || menu.open) return;
+    menu.replaceChildren();
+    label(menu, t("tabArrange"));
+    add(menu, "strong", "").textContent = entryFor(id).title.textContent;
+    const targets = leaves(tree).filter((v) => v !== id);
+    const target = add(menu, "select", "");
+    target.dataset.target = "";
+    label(target, t("tabTarget"));
+    for (const v of targets) target.add(new Option(entryFor(v).title.textContent, v));
+    target.hidden = !targets.length;
+    if (targets.includes(active)) target.value = active;
+    const i = tabs.findIndex((tab) => tab.id === id);
+    for (const action of ["left", "right", "top", "bottom", "center", "prev", "next"]) {
+      const button = add(menu, "button", "");
+      button.dataset.move = action;
+      button.textContent = t("move" + action);
+      const delta = action === "prev" ? -1 : action === "next" ? 1 : 0;
+      button.disabled = delta
+        ? !tabs[i + delta]
+        : !targets.length || (action !== "center" && targets.length === 4);
+      button.onclick = () => {
+        menu.close();
+        if (delta) reorder(id, i + delta);
+        else move(id, target.value, action);
+        entryFor(id)?.tab.focus();
+      };
+    }
+    const close = add(menu, "button", "");
+    close.textContent = t("close");
+    close.onclick = () => menu.close();
+    menu.showModal();
+  }
+  function begin(g) {
+    if (gesture !== g) return;
+    g.drag = true;
+    g.tab.setPointerCapture(g.pointer);
+    document.body.classList.add("tab-dragging");
+    callbacks.moved();
+    paint(g);
+  }
+  function paint(g) {
+    cancelAnimationFrame(scrollFrame);
+    const { x, y, id } = g;
+    g.drop = null;
+    preview.hidden = true;
+    const at = document.elementFromPoint(x, y);
+    if (strip.contains(at)) {
+      const r = strip.getBoundingClientRect();
+      const others = tabs.filter((v) => v.id !== id).map((v) => entryFor(v.id).group.getBoundingClientRect());
+      const index = others.findIndex((rect) => x < rect.left + rect.width / 2);
+      const line = index < 0 ? others.at(-1)?.right : others[index].left;
+      if (line == null) return;
+      const n = index < 0 ? others.length : index;
+      g.drop = () => reorder(id, n);
+      preview.dataset.edge = "order";
+      box(preview, clamp(line, r.left + 2, r.right - 2) - 2, r.top + 4, 4, r.height - 8);
+      const speed = x < r.left + 32 ? -9 : x > r.right - 32 ? 9 : 0;
+      if (speed)
+        scrollFrame = requestAnimationFrame(() => {
+          if (gesture !== g) return;
+          strip.scrollLeft += speed;
+          paint(g);
+        });
+    } else {
+      const panel = at?.closest(".layout-panel");
+      const target = panel?.querySelector("main")?.dataset.session;
+      if (!target || target === id || phone.matches) return;
+      const r = panel.getBoundingClientRect();
+      const a = (x - r.left) / r.width,
+        b = (y - r.top) / r.height;
+      const min = Math.min(a, b, 1 - a, 1 - b);
+      const edge =
+        min > 0.26 ? "center" : min === a ? "left" : min === b ? "top" : min === 1 - a ? "right" : "bottom";
+      if (edge !== "center" && leaves(tree).length === 4 && !leaves(tree).includes(id)) return;
+      const w = r.width / (["left", "right"].includes(edge) ? 2 : 1);
+      const h = r.height / (["top", "bottom"].includes(edge) ? 2 : 1);
+      preview.dataset.edge = edge;
+      box(preview, edge === "right" ? r.right - w : r.left, edge === "bottom" ? r.bottom - h : r.top, w, h);
+      g.drop = () => move(id, target, edge);
+    }
+    preview.hidden = false;
+  }
+  function finish(commit) {
+    const g = gesture;
+    if (!g) return;
+    gesture = null;
+    clearTimeout(g.timer);
+    cancelAnimationFrame(scrollFrame);
+    if (!g.drag && !g.pan) return;
+    document.body.classList.remove("tab-dragging");
+    preview.hidden = true;
+    if (g.tab.hasPointerCapture(g.pointer)) g.tab.releasePointerCapture(g.pointer);
+    suppress = performance.now() + 450;
+    callbacks.moved();
+    if (commit && g.drag) g.drop?.();
+  }
+  let suppress = 0;
+  document.addEventListener(
+    "pointerdown",
+    () => {
+      suppress = 0;
+    },
+    true,
+  );
+  document.addEventListener(
+    "click",
+    (e) => {
+      if (
+        gesture?.drag ||
+        (performance.now() < suppress &&
+          e.detail &&
+          (e.target.closest(".layout-label") || e.target.closest('[data-part="decision"]')))
+      ) {
+        e.stopImmediatePropagation();
+        e.preventDefault();
+      }
+    },
+    true,
+  );
+  document.addEventListener(
+    "keydown",
+    (e) => {
+      if (e.key === "Escape" && (gesture || resizing)) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        finish(false);
+        if (resizing) {
+          resizing.adjust(resizing.value);
+          resizing.el.releasePointerCapture(resizing.id);
+          callbacks.moved();
+        }
+      }
+    },
+    true,
+  );
+  window.addEventListener("blur", () => finish(false));
+  function draggable(entry) {
+    const { tab } = entry;
+    tab.setAttribute("aria-haspopup", "dialog");
+    tab.setAttribute("aria-keyshortcuts", "Shift+F10");
+    tab.oncontextmenu = (e) => {
+      e.preventDefault();
+      tabMenu(entry.id);
+    };
+    tab.onpointerdown = (e) => {
+      if (e.button || !e.isPrimary || gesture || resizing) return;
+      const g = (gesture = {
+        id: entry.id,
+        tab,
+        pointer: e.pointerId,
+        x: e.clientX,
+        y: e.clientY,
+        x0: e.clientX,
+        y0: e.clientY,
+        left: strip.scrollLeft,
+        touch: e.pointerType === "touch",
+      });
+      if (g.touch) g.timer = setTimeout(() => begin(g), 390);
+    };
+    tab.onlostpointercapture = (e) => {
+      if (gesture?.pointer === e.pointerId) finish(false);
+    };
+  }
+  document.addEventListener("pointermove", (e) => {
+    const g = gesture;
+    if (!g || g.pointer !== e.pointerId) return;
+    g.x = e.clientX;
+    g.y = e.clientY;
+    if (g.drag) return paint(g);
+    if (g.pan || Math.hypot(g.x - g.x0, g.y - g.y0) > 6) {
+      if (!g.touch) return begin(g);
+      clearTimeout(g.timer);
+      g.pan = true;
+      strip.scrollLeft = g.left + g.x0 - g.x;
+    }
+  });
+  document.addEventListener("pointerup", (e) => {
+    const g = gesture;
+    if (!g || g.pointer !== e.pointerId) return;
+    if (g.drag) paint(Object.assign(g, { x: e.clientX, y: e.clientY }));
+    finish(true);
+  });
+  document.addEventListener("pointercancel", (e) => {
+    if (gesture?.pointer === e.pointerId) finish(false);
+  });
 
   function create(element) {
     const panel = add(grid, "div", "layout-panel", "tabpanel");
@@ -146,6 +422,9 @@ export function layout(root, t, callbacks) {
     tab.append(pin, eye);
     const badge = add(tab, "span", "layout-badge");
     const entry = { panel, group, tab, title, state, eye, pin, badge };
+    entry.rail = separator(element, "activity-divider");
+    element.querySelector(".activity-panel").addEventListener("toggle", callbacks.moved);
+    draggable(entry);
     entry.close = action(group, "close", () => callbacks.close(entry.id));
     const focus = () => {
       if (entry.id !== active) callbacks.focus(entry.id);
@@ -154,6 +433,11 @@ export function layout(root, t, callbacks) {
     panel.addEventListener("focusin", focus);
     tab.onclick = focus;
     tab.onkeydown = (e) => {
+      if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
+        e.preventDefault();
+        tabMenu(entry.id);
+        return;
+      }
       if (e.altKey || e.metaKey || e.ctrlKey || e.shiftKey || e.isComposing) return;
       const i = tabs.findIndex((item) => item.id === entry.id);
       const target = { ArrowLeft: i - 1, ArrowRight: i + 1, Home: 0, End: tabs.length - 1 }[e.key];
@@ -179,14 +463,10 @@ export function layout(root, t, callbacks) {
       pins.delete(entry.id);
       entries.delete(element);
     }
-    if (active !== focusedId || !slots.length) select(focusedId);
-    slots = slots.filter((id) => tabs.some((tab) => tab.id === id));
-    if (mode !== "single" && slots.length < 2) single();
-    else if (mode === "grid" && slots.length === 2) mode = "right";
-
+    if (active !== focusedId || !tree) select(focusedId);
+    tree = mapTree(tree, (id) => (tabs.some((tab) => tab.id === id) ? id : ""));
+    if (!leaves(tree).includes(focusedId)) tree = focusedId;
     strip.setAttribute("aria-label", t("tabs"));
-    label(columns.handle, t("splitResize"));
-    label(rows.handle, t("splitResize"));
     buttons.pin.hidden = !active;
     buttons.pin.setAttribute("aria-pressed", String(pins.has(active)));
     for (const [key, word] of Object.entries({
@@ -213,7 +493,8 @@ export function layout(root, t, callbacks) {
       entry.close.hidden = pinned;
       entry.pin.style.display = pinned ? "" : "none";
       const summary = [name, state, pinned && t("tabPinned"), readonly && t("readonly"), attention]
-        .filter(Boolean).join(" · ");
+        .filter(Boolean)
+        .join(" · ");
       if (entry.id === id && entry.summary !== summary && !shown.includes(id)) announcements.push(summary);
       entry.id = id;
       entry.summary = summary;
@@ -227,27 +508,182 @@ export function layout(root, t, callbacks) {
       const count = approvals ? String(Number(approvals)) : "";
       if (entry.badge.textContent !== count) entry.badge.textContent = count;
     }
+    for (const [index, tab] of tabs.entries()) {
+      const group = entries.get(tab.element).group;
+      if (strip.children[index] !== group) strip.insertBefore(group, strip.children[index] || null);
+    }
     if (announcements.length) status.textContent = announcements.join(". ");
     draw();
     if (lostFocus) strip.querySelector('[aria-selected="true"]')?.focus();
   }
 
-  const gutter = 12;
+  // All separators share keyboard, pointer and range semantics. Constrain
+  // the displayed value without changing a saved ratio on viewport shrink.
+  function separator(parent, cls) {
+    const el = add(parent, "div", cls, "separator");
+    el.tabIndex = 0;
+    let options;
+    function adjust(value) {
+      const o = options;
+      o.change(clamp(value, o.min, o.max));
+      callbacks.moved();
+      draw();
+    }
+    el.onkeydown = (e) => {
+      if (e.altKey || e.metaKey || e.ctrlKey || e.shiftKey || e.isComposing) return;
+      const { value, min, max, initial, x } = options;
+      const steps = x ? { ArrowLeft: -24, ArrowRight: 24 } : { ArrowUp: -24, ArrowDown: 24 };
+      const n = { Home: min, End: max, Enter: initial }[e.key] ?? value + steps[e.key];
+      if (!Number.isFinite(n)) return;
+      e.preventDefault();
+      adjust(n);
+    };
+    el.ondblclick = () => adjust(options.initial);
+    el.onpointerdown = (e) => {
+      if (!e.isPrimary || e.button || gesture || resizing) return;
+      el.setPointerCapture(e.pointerId);
+      resizing = {
+        el,
+        adjust,
+        id: e.pointerId,
+        start: options.x ? e.clientX : e.clientY,
+        value: options.value,
+      };
+      callbacks.moved();
+    };
+    el.onpointermove = (e) => {
+      if (resizing?.el === el && resizing.id === e.pointerId)
+        adjust(resizing.value + (options.x ? e.clientX : e.clientY) - resizing.start);
+    };
+    el.onpointercancel = (e) => {
+      if (resizing?.el === el && resizing.id === e.pointerId) adjust(resizing.value);
+    };
+    el.onlostpointercapture = () => {
+      if (resizing?.el !== el) return;
+      resizing = null;
+      callbacks.moved();
+    };
+    return {
+      el,
+      sync(o) {
+        options = o;
+        label(el, t(o.label || "splitResize"));
+        el.setAttribute("aria-orientation", o.x ? "vertical" : "horizontal");
+        for (const [key, n] of [
+          ["min", o.min],
+          ["max", o.max],
+          ["now", o.value],
+        ])
+          el.setAttribute("aria-value" + key, String(Math.round((n * 100) / o.size)));
+      },
+    };
+  }
+  const side = separator(root.parentElement, "sidebar-divider");
+  function place(n, x, y, w, h, path, used) {
+    if (typeof n === "string") {
+      const entry = entryFor(n);
+      if (!entry) return;
+      // Focus can hide the mobile tab strip before ResizeObserver runs.
+      // A sole pane should follow its container in the same layout pass.
+      if (path === "root") Object.assign(entry.panel.style, { left: "0", top: "0", width: "100%", height: "100%" });
+      else box(entry.panel, x, y, w, h);
+      const initial = clamp(Math.round(w * 0.34), 332, 460);
+      const max = Math.max(280, w - 360);
+      const width = clamp(rail || initial, 280, max);
+      entry.panel.style.setProperty("--activity-width", width + "px");
+      entry.rail.sync({
+        x: true,
+        min: w - max,
+        max: w - 280,
+        value: w - width,
+        size: w,
+        initial: w - initial,
+        label: "activityResize",
+        change: (v) => {
+          rail = w - v;
+        },
+      });
+      return;
+    }
+    const across = n.axis === "x",
+      i = across ? 0 : 1;
+    const size = (across ? w : h) - gap;
+    const min = minimum(n.a)[i],
+      max = size - minimum(n.b)[i];
+    const value = clamp(Math.round(size * n.ratio), min, max);
+    let handle = dividers.get(path);
+    if (!handle) {
+      handle = separator(grid, "layout-divider");
+      handle.el.dataset.path = path;
+      dividers.set(path, handle);
+    }
+    used.add(path);
+    handle.sync({
+      x: across,
+      min,
+      max,
+      value,
+      size,
+      initial: size / 2,
+      change: (v) => {
+        n.ratio = v / size;
+      },
+    });
+    const dx = across ? value : 0,
+      dy = across ? 0 : value;
+    box(handle.el, x + dx, y + dy, across ? gap : w, across ? h : gap);
+    place(n.a, x, y, across ? value : w, across ? h : value, path + "0", used);
+    place(
+      n.b,
+      x + dx + (across ? gap : 0),
+      y + dy + (across ? 0 : gap),
+      across ? size - value : w,
+      across ? h : size - value,
+      path + "1",
+      used,
+    );
+  }
+  function fits(n) {
+    const [w, h] = minimum(n);
+    return !phone.matches && grid.clientWidth >= w && grid.clientHeight >= h;
+  }
   function draw() {
-    const canRight = grid.clientWidth >= 840 + gutter && grid.clientHeight >= 320;
-    const canBelow = grid.clientWidth >= 420 && grid.clientHeight >= 640 + gutter;
-    const canGrid = canRight && canBelow;
-    const split = { grid: canGrid, right: canRight, below: canBelow, single: false }[mode];
+    const width = root.parentElement.clientWidth;
+    const max = Math.max(220, Math.min(540, width - 400));
+    const left = clamp(sidebar, 220, max);
+    root.parentElement.style.setProperty("--sidebar", left + "px");
+    side.sync({
+      x: true,
+      min: 220,
+      max,
+      size: width || 1,
+      value: left,
+      initial: 272,
+      label: "sidebarResize",
+      change: (v) => {
+        sidebar = v;
+      },
+    });
+    const slots = leaves(tree);
+    const split = slots.length > 1 && fits(tree);
     const visible = split ? slots : [active];
-    buttons.right.hidden = !active || !canRight;
-    buttons.below.hidden = !active || !canBelow;
-    buttons.grid.hidden = !canGrid || tabs.length < 3;
+    buttons.right.hidden = !active || !fits(branch("x", "a", "b"));
+    buttons.below.hidden = !active || !fits(branch("y", "a", "b"));
+    buttons.grid.hidden = tabs.length < 3 || !fits(preset(["a", "b", "c", "d"], "grid"));
     buttons.swap.hidden = buttons.equal.hidden = !split;
     buttons.single.hidden = slots.length < 2;
-    grid.dataset.mode = split ? mode : "single";
+    grid.dataset.mode = split ? "split" : "single";
     grid.dataset.count = String(visible.length);
-    columns.show(split && mode !== "below");
-    rows.show(split && mode !== "right");
+    const used = new Set();
+    place(split ? tree : active, 0, 0, grid.clientWidth, grid.clientHeight, "root", used);
+    for (const [path, h] of dividers)
+      if (!used.has(path)) {
+        h.el.remove();
+        dividers.delete(path);
+      }
+    const geometry = JSON.stringify([tree, visible, left, rail, grid.clientWidth, grid.clientHeight]);
+    if (lastGeometry !== geometry) callbacks.moved();
+    lastGeometry = geometry;
     const roving =
       strip.contains(document.activeElement) && document.activeElement.getAttribute("role") === "tab";
     const changed =
@@ -275,61 +711,6 @@ export function layout(root, t, callbacks) {
     }
   }
 
-  function separator(across) {
-    const divider = add(grid, "div", "layout-divider", "separator");
-    divider.tabIndex = 0;
-    divider.hidden = true;
-    let fraction = 0.5, drag = null;
-    const extent = () => (across ? grid.clientWidth : grid.clientHeight) - gutter;
-    function resize(value = fraction) {
-      const size = extent(),
-        min = across ? 420 : 320;
-      if (size < 2 * min) return;
-      fraction = Math.min(1 - min / size, Math.max(min / size, value));
-      grid.style.setProperty(across ? "--width" : "--height", fraction * size + "px");
-      divider.setAttribute("aria-orientation", across ? "vertical" : "horizontal");
-      divider.setAttribute("aria-valuemin", String(Math.round((min / size) * 100)));
-      divider.setAttribute("aria-valuemax", String(Math.round((1 - min / size) * 100)));
-      divider.setAttribute("aria-valuenow", String(Math.round(fraction * 100)));
-      if (drag) callbacks.remember();
-    }
-    divider.onkeydown = (e) => {
-      if (e.altKey || e.metaKey || e.ctrlKey || e.shiftKey || e.isComposing) return;
-      const delta = 24 / extent();
-      const directions = across
-        ? { ArrowLeft: -delta, ArrowRight: delta }
-        : { ArrowUp: -delta, ArrowDown: delta };
-      if (e.key === "Home") resize(0);
-      else if (e.key === "End") resize(1);
-      else if (e.key === "Enter") resize(0.5);
-      else if (typeof directions[e.key] === "number") resize(fraction + directions[e.key]);
-      else return;
-      callbacks.remember();
-      e.preventDefault();
-    };
-    divider.ondblclick = () => { resize(0.5); callbacks.remember(); };
-    const coordinate = (e) => (across ? e.clientX : e.clientY);
-    divider.onpointerdown = (e) => {
-      if (e.button !== 0 || !e.isPrimary) return;
-      divider.setPointerCapture(e.pointerId);
-      drag = coordinate(e) - fraction * extent();
-    };
-    divider.onpointermove = (e) => {
-      if (drag !== null && divider.hasPointerCapture(e.pointerId)) resize((coordinate(e) - drag) / extent());
-    };
-    divider.onlostpointercapture = () => {
-      drag = null;
-    };
-    return {
-      fraction: () => fraction,
-      handle: divider,
-      resize,
-      show(visible) {
-        divider.hidden = !visible;
-        if (visible) resize();
-      },
-    };
-  }
   new ResizeObserver(() => {
     if (tabs.length) draw();
   }).observe(grid);
@@ -343,20 +724,24 @@ export function layout(root, t, callbacks) {
     update,
     show,
     visible: () => [...shown],
-    pinned: id => pins.has(id),
+    pinned: (id) => pins.has(id),
+    cancelGesture() {
+      finish(false);
+      menu.close();
+      resizing = null;
+    },
+    busy: () => !!gesture?.drag || !!resizing,
+    valid: (saved, ids) => !!savedTree(saved, ids),
     snapshot() {
-      return { active, slots, mode, pins: [...pins], width: columns.fraction(), height: rows.fraction() };
+      return { active, tree, pins: [...pins], sidebar, rail };
     },
     restore(saved, valid) {
+      const next = savedTree(saved, valid);
+      if (!leaves(next).includes(active)) return;
       for (const id of saved.pins) if (valid.has(id)) pins.add(id);
-      const ids = [...new Set(saved.slots.filter(id => valid.has(id)))].slice(0, 4);
-      if (ids.includes(active) && (ids.length === 2 && ["right","below"].includes(saved.mode)
-        || ids.length >= 3 && saved.mode === "grid")) {
-        slots = ids;
-        mode = saved.mode;
-        if (Number.isFinite(saved.width)) columns.resize(saved.width);
-        if (Number.isFinite(saved.height)) rows.resize(saved.height);
-      }
+      tree = next;
+      sidebar = Number.isFinite(saved.sidebar) ? clamp(saved.sidebar, 220, 540) : 272;
+      rail = Number.isFinite(saved.rail) ? clamp(saved.rail, 0, 4096) : 0;
       update(tabs, active);
     },
     cancelSplit() {
@@ -364,15 +749,19 @@ export function layout(root, t, callbacks) {
     },
     reset() {
       tabs = [];
-      shown = slots = [];
+      shown = [];
       active = pending = status.textContent = "";
-      mode = "single";
+      tree = "";
+      sidebar = 272;
+      rail = 0;
+      finish(false);
+      menu.close();
       for (const entry of entries.values()) entry.panel.remove();
       entries.clear();
       strip.replaceChildren();
       pins.clear();
-      rows.show(false);
-      columns.show(false);
+      for (const h of dividers.values()) h.el.remove();
+      dividers.clear();
     },
   };
 }
@@ -380,14 +769,21 @@ export function layout(root, t, callbacks) {
 // Only the session's own decision card can accept or decline a request.
 // The inbox is a directory; tab titles and OS alerts get fixed labels only.
 export function inbox(t, navigate) {
-  const byId = id => document.getElementById(id);
-  const dialog = byId("inbox"), list = byId("inboxList"), toggle = byId("alerts");
+  const byId = (id) => document.getElementById(id);
+  const dialog = byId("inbox"),
+    list = byId("inboxList"),
+    toggle = byId("alerts");
   const trigger = action(document.querySelector(".layout-controls"), "attention", open);
   trigger.setAttribute("aria-haspopup", "dialog");
   trigger.setAttribute("aria-controls", "inbox");
   trigger.setAttribute("aria-keyshortcuts", "Alt+J");
   const count = add(trigger, "b", "layout-badge");
-  let rows = [], connected = false, enabled = false, generation = 0, latest, lastDraw;
+  let rows = [],
+    connected = false,
+    enabled = false,
+    generation = 0,
+    latest,
+    lastDraw;
   const available = () => window.isSecureContext && typeof window.Notification === "function";
 
   function alerts() {
@@ -418,8 +814,10 @@ export function inbox(t, navigate) {
         enabled = false;
         silence();
       } else {
-        const permission = Notification.permission === "default"
-          ? await Notification.requestPermission() : Notification.permission;
+        const permission =
+          Notification.permission === "default"
+            ? await Notification.requestPermission()
+            : Notification.permission;
         if (revision === generation) enabled = permission === "granted";
       }
       alerts();
@@ -452,8 +850,11 @@ export function inbox(t, navigate) {
   }
   function draw() {
     // Leave focused controls in place across directory polls and typing.
-    const revision = JSON.stringify([connected, document.documentElement.lang,
-      rows.map(s => [s.id, s.status, s.count, s.name, s.workspace, s.controller])]);
+    const revision = JSON.stringify([
+      connected,
+      document.documentElement.lang,
+      rows.map((s) => [s.id, s.status, s.count, s.name, s.workspace, s.controller]),
+    ]);
     if (revision === lastDraw) return;
     lastDraw = revision;
     const selected = document.activeElement?.dataset.sessionId;
@@ -466,10 +867,16 @@ export function inbox(t, navigate) {
       button.dataset.state = entry.status;
       button.disabled = !connected;
       add(button, "small", "").textContent = [t(entry.status), entry.count > 1 && String(entry.count)]
-        .filter(Boolean).join(" · ");
+        .filter(Boolean)
+        .join(" · ");
       add(button, "strong", "").textContent = seen(entry.name || entry.id);
-      add(button, "small", "").textContent = [seen(entry.workspace), seen(entry.id).slice(-8),
-        entry.controller && t("controller") + " " + seen(entry.controller)].filter(Boolean).join(" · ");
+      add(button, "small", "").textContent = [
+        seen(entry.workspace),
+        seen(entry.id).slice(-8),
+        entry.controller && t("controller") + " " + seen(entry.controller),
+      ]
+        .filter(Boolean)
+        .join(" · ");
       button.onclick = () => {
         if (!connected) return;
         dialog.close();
@@ -482,20 +889,28 @@ export function inbox(t, navigate) {
   }
   function update(items, online, stale) {
     connected = online && !stale;
-    const pending = items.filter(s => s.status !== "busy");
+    const pending = items.filter((s) => s.status !== "busy");
     const working = items.length - pending.length;
-    const failed = pending.filter(s => s.status === "failed").length;
+    const failed = pending.filter((s) => s.status === "failed").length;
     const n = pending.reduce((total, row) => total + row.count, 0);
     count.hidden = !n;
     count.textContent = n ? String(n) : "";
     label(trigger, t("inbox") + (n ? " · " + n : "") + " (Alt+J)");
-    const state = !online ? t("disconnected") : stale ? t("stale")
-      : [n > failed && n - failed + " " + t("waiting"), failed && failed + " " + t("failed"),
-          working && working + " " + t("busy")].filter(Boolean).join(" · ");
+    const state = !online
+      ? t("disconnected")
+      : stale
+        ? t("stale")
+        : [
+            n > failed && n - failed + " " + t("waiting"),
+            failed && failed + " " + t("failed"),
+            working && working + " " + t("busy"),
+          ]
+            .filter(Boolean)
+            .join(" · ");
     const title = ["HEALIX", state].filter(Boolean).join(" · ");
     if (document.title !== title) document.title = title;
     byId("inboxStatus").textContent = state || t("idle");
-    rows = pending.concat(items.filter(s => s.status === "busy"));
+    rows = pending.concat(items.filter((s) => s.status === "busy"));
     if (dialog.open) draw();
   }
   return { open, update, notify, reset };

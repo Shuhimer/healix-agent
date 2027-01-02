@@ -35,8 +35,7 @@ for (const el of document.querySelectorAll("[data-icon]")) {
 document.documentElement.dataset.theme = matchMedia("(prefers-color-scheme:dark)").matches ? "dark" : "light";
 function translate() {
   document.documentElement.lang = lang;
-  for (const el of document.querySelectorAll('[data-part="language"]'))
-    el.textContent = lang === "ko" ? "EN" : "한국어";
+  $("language").textContent = lang === "ko" ? "EN" : "한국어";
   for (const e of document.querySelectorAll("[data-t]")) e.textContent = t(e.dataset.t);
   for (const e of document.querySelectorAll("[data-placeholder],[data-label]")) {
     const text = t(e.dataset.placeholder || e.dataset.label);
@@ -415,6 +414,13 @@ for (const el of template.querySelectorAll("[id]")) {
 }
 const desk = layout($("desk"), t, {
   focus,
+  moved:()=>{for(const v of tabs.values()) v.rearm();},
+  order(ids){
+    const sorted=ids.map(id=>[id,tabs.get(id)]);
+    tabs.clear();
+    for(const [id,view] of sorted)tabs.set(id,view);
+    updateTabs();
+  },
   close: guarded(closeTab),
   open: picker,
   newSession: () => $("new").click(),
@@ -422,6 +428,18 @@ const desk = layout($("desk"), t, {
   remember,
 });
 const attention = inbox(t, guarded(id => attach(id)));
+$("theme").onclick = () => {
+  const d = document.documentElement.dataset;
+  d.theme = d.theme === "dark" ? "light" : "dark";
+};
+$("language").onclick = () => {
+  lang = lang === "ko" ? "en" : "ko";
+  translate();
+  health();
+  list();
+  for (const view of tabs.values()) view.translate();
+};
+document.querySelector(".layout-controls").append($("preferences"));
 function updateInbox() {
   // Keep the live directory independent of search and pagination. The
   // event feed of an attached session is fresher than a concurrent poll.
@@ -584,11 +602,12 @@ function restoreLayout() {
     data = JSON.parse(sessionStorage.getItem(layoutKey));
   } catch { return forget(); }
   if (!data || data.server !== hello.server_id || !tabs.has("") ||
-      ![data.ids, data.slots, data.pins, data.favorites].every(Array.isArray)) return forget();
+      ![data.ids, data.pins, data.favorites].every(Array.isArray)) return forget();
   const known = new Map(sessions.map(s => [s.id, s]));
   const valid = id => /^ses_[0-9a-f]{32}$/.test(id) && known.has(id);
   const ids = new Set(data.ids.slice(0, 8).filter(valid));
   for (const id of data.favorites.slice(0, 100)) if (valid(id)) favorites.add(id);
+  if (ids.size && !desk.valid(data,ids)) return forget();
   if (ids.size) {
     tabs.get("").dispose();
     tabs.delete("");
@@ -1323,7 +1342,7 @@ function pane(sid, summary, watch = false) {
     if (shown && left > 0) arming = setTimeout(arm, left + 1);
   }
   function meant() {
-    return !!shown && !reader.open && !owner && !sending && visible && !document.hidden && performance.now() - since >= PAUSE;
+    return !!shown && !desk.busy() && !reader.open && !owner && !sending && visible && !document.hidden && performance.now() - since >= PAUSE;
   }
   function rearm() {
     // Nobody read it while the tab was behind another.
@@ -1861,10 +1880,7 @@ function pane(sid, summary, watch = false) {
       draft.focus();
     }
   });
-  $("theme").onclick = () => {
-    const d = document.documentElement.dataset;
-    d.theme = d.theme === "dark" ? "light" : "dark";
-  };
+
   $("menu").onclick = () => menu(true);
   $("release").onclick = guarded(async () => {
     if (!canAct()) return;
@@ -2052,13 +2068,7 @@ function pane(sid, summary, watch = false) {
   $("stop").onclick = guarded(async () => {
     if (canAct()) await link.call("session.interrupt", { session: sid }, true);
   });
-  $("language").onclick = () => {
-    lang = lang === "ko" ? "en" : "ko";
-    translate();
-    health();
-    list();
-    for (const view of tabs.values()) view.translate();
-  };
+
   const tick = setInterval(() => {
     if (!visible || !online || !attached || document.hidden) return;
     const wait = decision.querySelector("time");
@@ -2300,6 +2310,7 @@ function signIn(message = "") {
 let poll;
 function lock() {
   online = false;
+  desk.cancelGesture();
   for (const view of tabs.values()) view.disconnect();
   clearTimeout(refresh);
   clearInterval(poll);

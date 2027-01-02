@@ -3189,6 +3189,7 @@
     ],
     "evidence": [
       "The previous Chromium run found no grid control and the Changes dialog omitted the session name.",
+      "At 1024 px the old browser hid the side-by-side action. The Chromium split tests exercise nested boundaries, touch, keyboard, live tasks, draft retention and decision protection.",
       "Chromium 156 on Linux exercised a mock model, a real temporary Git repository, eight tabs and twenty reconnects. Four streams of 10,000 events held 560 visible rows."
     ]
   },
