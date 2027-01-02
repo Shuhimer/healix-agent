@@ -1072,6 +1072,13 @@ select a tab. Click a visible session to focus it. Drag the divider or use
 its arrow keys. Double-click or press Enter on it to reset. Collapse keeps
 all tabs. A small screen shows one pane until the layout fits again.
 
+Drag a tab label along the strip to reorder it. Hold first on a touch
+screen. Drop on a pane edge to split there, or in its center to replace
+or swap sessions. Escape cancels. Right-click a tab or press Shift+F10
+to choose a target and a direction, or move the tab earlier or later.
+Each divider, including the sidebar and the wide activity panel, moves
+independently. Use Home and End for its limits.
+
 With three or more tabs and enough room, choose the grid for up to four
 sessions. With three, the bottom pane spans both columns. Pin the focused
 tab to hide its close button until you unpin it. The grid prefers pinned

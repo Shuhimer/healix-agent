@@ -57,6 +57,13 @@ function setup() {
       { system: "You name conversations", text: "Index refresh" },
       { when: "warm cache", text: answer, linger_ms: 200 },
       { when: "first change", text: reply },
+      { when: "Compare cold and warm", text: "A cold run downloads the manifest. A warm run should only validate it." },
+      { when: "roll this out", text: "Start with the preview channel. Watch the cache hit rate and the error count." },
+      { when: "List the rollout checkpoints",
+        text:Array.from({length:40}, (_,i) => "Checkpoint " + (i+1)).join("\n\n") },
+      { when: "Wait for the next build", text:"Build", linger_ms:3000, after_linger:" verified." },
+      { when: "Write the release note", step:0,
+        tool_calls:[{name:"write",arguments:{path:"release-note.txt",content:"Skip unchanged downloads."}}] },
       { when: "unsafe output", text: hostile },
       { when: "inspect picture", text: "{{images}} pictures received" },
       { when: "hold", until: "never", text: "Unexpected reply" },
@@ -224,6 +231,296 @@ async function measure(page, db, ...ids) {
   assert.ok(received.rows.every(r => r.count === total && r.ordered), "Missing, repeated or reordered event");
   assert.ok(metrics.visibleRows <= ids.length * 140);
   assert.ok(metrics.frames > 1 && metrics.largestFrameGapMs < 2000, "UI stopped rendering during replay");
+}
+
+async function point(locator, x = 0.5, y = 0.5) {
+  const box = await locator.boundingBox();
+  assert.ok(box, "Missing " + locator);
+  return [box.x + box.width * x, box.y + box.height * y];
+}
+
+async function resizeBoundary(page, handle) {
+  assert.equal(await handle.getAttribute("role"), "separator");
+  const value = () => handle.getAttribute("aria-valuenow");
+  const original = await value();
+  const horizontal = await handle.getAttribute("aria-orientation") === "horizontal";
+  await handle.press("Home");
+  const min = await value();
+  await handle.press("End");
+  const max = await value();
+  assert.ok(Number(min) < Number(original) && Number(original) < Number(max));
+  await handle.press("Enter");
+  assert.equal(await value(), original);
+  await handle.press(horizontal ? "ArrowUp" : "ArrowLeft");
+  assert.notEqual(await value(), original);
+  await handle.press("Enter");
+  const [x, y] = await point(handle);
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(horizontal ? x : x + 24, horizontal ? y + 24 : y, {steps: 6});
+  await page.mouse.up();
+  assert.notEqual(await value(), original);
+  await handle.dblclick();
+  assert.equal(await value(), original);
+}
+
+// Real pointer capture and hit testing. All four sessions stay attached during
+// layout changes, even when a compact viewport temporarily hides three of them.
+async function exerciseSplit(browser, rpc, url) {
+  const names = ["cache-audit", "index-sync", "benchmarks", "rollout"];
+  const ids = [];
+  for (const name of names) ids.push((await rpc("session.create", { name, cwd })).id);
+  const desktop = { width: 1560, height: 980 };
+  const context = await browser.newContext({ viewport: desktop, locale: "en-US", hasTouch: true });
+  const page = await context.newPage();
+  page.setDefaultTimeout(10000);
+  const errors = [], calls = [];
+  page.on("pageerror", e => errors.push(e.message));
+  page.on("websocket", ws => ws.on("framesent", ({payload}) => {
+    const {method} = JSON.parse(payload);
+    if (["session.attach", "session.detach", "event.subscribe", "event.unsubscribe",
+      "task.submit", "approval.resolve"].includes(method)) calls.push(method);
+  }));
+  const tab = i => page.locator(".layout-label").filter({hasText: names[i]});
+  const pane = i => page.locator('main[data-session="' + ids[i] + '"]');
+  const part = (i, name) => pane(i).locator('[data-part="' + name + '"]');
+  const boxes = () => Promise.all(ids.map((_,i) => pane(i).boundingBox()));
+  const split = path => page.locator('.layout-divider[data-path="root' + path + '"]:visible');
+  const order = () => page.locator(".layout-title").allTextContents();
+  const shot = async name => {
+    if (captures) await page.screenshot({path: join(captures, "split-" + name + ".png")});
+  };
+  const viewport = async size => {
+    await page.setViewportSize(size);
+    await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+  };
+  const start = async (i, at) => {
+    await tab(i).scrollIntoViewIfNeeded();
+    await page.mouse.move(...await point(tab(i)));
+    await page.mouse.down();
+    await page.mouse.move(...at, {steps: 10});
+  };
+  const preview = edge => page.locator('.layout-drop[data-edge="' + edge + '"]').waitFor();
+  const drop = async (i, target, edge) => {
+    const coords = {left:[.06,.5], right:[.94,.5], top:[.5,.06], bottom:[.5,.94], center:[.5,.5]};
+    await start(i, await point(pane(target), ...coords[edge]));
+    await preview(edge);
+    await page.mouse.up();
+    await page.locator(".layout-drop").waitFor({state:"hidden"});
+  };
+  const keyboard = async (i, move, target) => {
+    await tab(i).press("Shift+F10");
+    const menu = page.locator(".tab-menu");
+    if (target !== undefined) await menu.locator("[data-target]").selectOption(ids[target]);
+    await menu.locator('[data-move="' + move + '"]').press("Enter");
+    await menu.waitFor({state:"hidden"});
+  };
+  await page.goto(url);
+  await page.waitForFunction(() => document.querySelector("#login h1").textContent);
+  await page.locator("#code").fill(run("web", "login").code);
+  await page.locator("#code").press("Enter");
+  await page.locator("#new").waitFor();
+  const send = async text => {
+    await page.locator("#prompt:enabled").fill(text);
+    await page.locator("#send").click();
+  };
+  for (const [i, question] of [prompt, "What is the first change?", "Compare cold and warm runs.", "How should we roll this out?"].entries()) {
+    await page.locator(".session").filter({hasText:names[i]}).first().click();
+    await pane(i).locator("#prompt:enabled").waitFor();
+    await send(question);
+    await part(i, "activity").filter({hasText:"Completed"}).waitFor();
+  }
+  assert.equal(await page.locator("#theme").count(), 1);
+  assert.equal(await page.locator("#language").count(), 1);
+  await resizeBoundary(page, page.locator(".sidebar-divider:visible"));
+  await tab(0).click();
+  await page.locator("#prompt").fill("Check the fallback path before merging");
+  await page.locator("#pictureInput").setInputFiles({name:"chart.png", mimeType:"image/png",
+    buffer:Buffer.from(await page.evaluate(() => {
+      const canvas = document.createElement("canvas");
+      canvas.width = canvas.height = 64;
+      const chart = canvas.getContext("2d");
+      chart.fillStyle = "#30705b";
+      [20,44,31,52].forEach((height,i) => chart.fillRect(5 + i*14, 58-height, 11, height));
+      return canvas.toDataURL().split(",")[1];
+    }), "base64")});
+  await page.locator("#picture").waitFor();
+  const attached = calls.length;
+  assert.deepEqual(await order(), names);
+  await start(2, await point(tab(1), .05));
+  await preview("order");
+  await page.mouse.up();
+  assert.deepEqual(await order(), [names[0], names[2], names[1], names[3]]);
+  await keyboard(2, "next");
+  assert.deepEqual(await order(), names);
+  await keyboard(2, "prev");
+  assert.deepEqual(await order(), [names[0], names[2], names[1], names[3]]);
+  await keyboard(2, "next");
+  const before = await boxes();
+  for (const escape of [true, false]) {
+    await start(1, await point(pane(0), .95));
+    await preview("right");
+    if (escape) await page.keyboard.press("Escape");
+    else await page.mouse.move(10, 100);
+    await page.mouse.up();
+    assert.deepEqual(await boxes(), before);
+  }
+  // A quick finger swipe belongs to scrolling. A long press can either be
+  // cancelled by the OS or dropped like a mouse drag.
+  const cdp = await context.newCDPSession(page);
+  const touch = (type, at) => cdp.send("Input.dispatchTouchEvent",
+    {type:"touch" + type, touchPoints:at ? [{x:at[0],y:at[1]}] : []});
+  for (const end of ["Swipe", "Cancel", "End"]) {
+    await touch("Start", await point(tab(1)));
+    if (end !== "Swipe") await sleep(650);
+    await touch("Move", await point(pane(0), .95));
+    if (end !== "Swipe") await preview("right");
+    await touch(end === "Cancel" ? end : "End");
+    if (end !== "End") assert.deepEqual(await boxes(), before);
+  }
+  await split("").waitFor();
+  const [x, y] = await point(split(""));
+  const width = (await boxes())[0].width;
+  await touch("Start", [x,y]);
+  await touch("Move", [x-36,y]);
+  await touch("End");
+  assert.ok((await boxes())[0].width < width);
+  await split("").press("Enter");
+  await cdp.detach();
+  for (const [width,height] of [[1024,768],[1100,700]]) {
+    await viewport({width,height});
+    for (const i of [0,1]) {
+      const send = await part(i,"send").boundingBox(), box = await part(i,"model").boundingBox();
+      assert.ok(send && box && send.x > box.x && send.y < box.y + box.height && send.x + send.width <= width);
+    }
+  }
+  await viewport(desktop);
+  await shot("2");
+  for (const edge of ["left", "top", "bottom", "right"]) {
+    await keyboard(1, edge, 0);
+    const [a,b] = await boxes();
+    const axis = ["left", "right"].includes(edge) ? "x" : "y";
+    assert.ok(["left", "top"].includes(edge) ? b[axis] < a[axis] : b[axis] > a[axis]);
+  }
+  await drop(1, 0, "left");
+  let [a,b] = await boxes();
+  assert.ok(b.x < a.x && b.y === a.y);
+  await drop(1, 0, "top");
+  [a,b] = await boxes();
+  assert.ok(b.y < a.y && b.x === a.x);
+  await drop(1, 0, "right");
+  await drop(2, 0, "center");
+  assert.equal(await pane(0).isVisible(), false);
+  await keyboard(0, "center", 2);
+  assert.deepEqual((await boxes()).slice(2), [null,null]);
+  await drop(2, 0, "bottom");
+  await shot("3");
+  for (const path of ["", "0"]) await resizeBoundary(page, split(path));
+  await start(3, await point(pane(1), .5, .94));
+  await preview("bottom");
+  await shot("drag");
+  await page.mouse.up();
+  await split("1").waitFor();
+  const four = await boxes();
+  assert.ok(four[0].x < four[1].x && four[2].y > four[0].y && four[3].y > four[1].y);
+  for (const path of ["", "0", "1"]) await resizeBoundary(page, split(path));
+  await split("0").press("ArrowDown");
+  const changed = await boxes();
+  assert.ok(changed[0].height > four[0].height && changed[2].height < four[2].height);
+  for (const i of [1,3]) assert.deepEqual(changed[i], four[i]);
+  await split("1").press("ArrowUp");
+  assert.deepEqual((await boxes())[0], changed[0]);
+  await shot("4");
+  const positioned = await boxes();
+  await drop(2,3,"center");
+  const swapped = await boxes();
+  assert.deepEqual(swapped[2], positioned[3]);
+  assert.deepEqual(swapped[3], positioned[2]);
+  assert.ok(swapped[2].x > swapped[3].x);
+  await viewport({width:360, height:780});
+  assert.equal((await boxes()).filter(Boolean).length, 1);
+  await viewport(desktop);
+  assert.deepEqual(await boxes(), swapped);
+  assert.equal(await part(0, "prompt").inputValue(), "Check the fallback path before merging");
+  assert.ok(await part(0,"picture").isVisible());
+  assert.equal(calls.length, attached, "No reattachment or submission during a layout change");
+
+  await tab(3).click();
+  await send("List the rollout checkpoints");
+  await part(3, "feed").getByText("Checkpoint 40", {exact:false}).first().waitFor();
+  const reading = part(3, "scroll");
+  await reading.evaluate(el => { el.scrollTop = 100; });
+  await drop(3, 2, "center");
+  assert.equal(await reading.evaluate(el => el.scrollTop), 100);
+
+  await tab(1).click();
+  await send("Wait for the next build");
+  await part(1, "feed").getByText("Build", {exact:true}).waitFor();
+  await page.locator("#stop").waitFor();
+  await drop(1, 0, "center");
+  assert.ok(await part(1,"stop").isVisible());
+  await part(1, "feed").getByText("Build verified.").waitFor();
+  assert.deepEqual(calls.slice(attached), ["task.submit", "task.submit"]);
+
+  await tab(2).click();
+  await send("Write the release note");
+  await page.locator("#decision").waitFor();
+  const confirmation = page.locator("#decision input");
+  if (await confirmation.isVisible()) await confirmation.fill(await page.locator("#host").textContent());
+  await page.locator("#approve:enabled").waitFor();
+  await page.locator("#approve").scrollIntoViewIfNeeded();
+  await start(3, await point(page.locator("#approve")));
+  await page.mouse.up();
+  assert.equal(calls.includes("approval.resolve"), false);
+  await tab(2).click();
+  await page.locator("#approve:enabled").waitFor();
+  // Run the stale click in the same input event after the layout's
+  // pointerup handler. Round trips to the driver can exceed the reading pause.
+  await part(2, "approve").evaluate(button => {
+    window.addEventListener("pointerup", () => {
+      window.disabledAfterMove = button.disabled;
+      button.click();
+    }, {once:true});
+  });
+  await drop(3, 2, "center");
+  assert.equal(await page.evaluate(() => window.disabledAfterMove), true,
+    "Moved approvals need a fresh reading interval");
+  assert.equal(calls.includes("approval.resolve"), false);
+  await tab(2).click();
+  await page.locator("#approve:enabled").waitFor();
+  await page.locator("#deny:enabled").click();
+  await page.locator("#decision").waitFor({state:"hidden"});
+  assert.equal(fs.existsSync(join(cwd, "release-note.txt")), false);
+
+  await page.locator("#workspaceOptions").click();
+  await page.locator("#rememberTabs").check();
+  const saved = () => page.evaluate(() => JSON.parse(sessionStorage.getItem("healix.layout")));
+  const snapshot = await saved();
+  function leaves(node) {
+    if (typeof node === "string") return [node];
+    assert.deepEqual(Object.keys(node).sort(), ["a","axis","b","ratio"]);
+    return [...leaves(node.a), ...leaves(node.b)];
+  }
+  assert.deepEqual(leaves(snapshot.tree).sort(), [...ids].sort());
+  const positions = await boxes();
+  await page.reload();
+  await until(async () => (await boxes()).every(Boolean), "all four panes restored");
+  assert.deepEqual(await boxes(), positions);
+  assert.deepEqual((await saved()).tree, snapshot.tree);
+  const restore = async layout => {
+    await page.evaluate(data => sessionStorage.setItem("healix.layout", JSON.stringify(data)), layout);
+    await page.reload();
+    await page.locator("#new").waitFor();
+  };
+  await restore({server:snapshot.server, ids, active:ids[0], mode:"right", slots:ids.slice(0,2),
+    width:.55, height:.5, favorites:[], pins:[]});
+  await split("").waitFor();
+  assert.deepEqual(leaves((await saved()).tree), ids.slice(0,2));
+  await restore({...snapshot, tree:{axis:"x",ratio:1.8,a:ids[0],b:ids[0]}});
+  assert.equal(await page.locator(".layout-divider:visible").count(), 0);
+  assert.deepEqual(errors, []);
+  await context.close();
+  console.log("Pointer, keyboard, touch, independent dividers, live tasks and split restoration passed.");
 }
 
 async function exercise() {
@@ -446,6 +743,13 @@ async function exercise() {
     await page.locator("#retryTab").click();
     await ready();
     assert.equal(await page.evaluate(() => window.submits), 0);
+    // A laptop must permit two working editors next to the session directory.
+    for (const [width, height] of [[1024, 768], [1100, 700]]) {
+      await page.setViewportSize({ width, height });
+      await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+      assert.ok(await page.locator('[data-layout="right"]').isVisible(), "side split offered at " + width);
+    }
+    await page.setViewportSize({ width: 1340, height: 860 });
     // Let the old retry budget expire with real browser network errors.
     const outage = Math.max(22, Number(process.env.HEALIX_BROWSER_OUTAGE_SECONDS || 22));
     await promptBox.fill("draft through a long outage");
@@ -689,7 +993,7 @@ async function exercise() {
     assert.equal((await rpc("session.get", { session: demo.id })).auto_approve.minutes, 0);
     await page.locator("#autoOff").click();
     await page.locator("#autoStatus").waitFor({ state: "hidden" });
-    const divider = page.getByRole("separator");
+    const divider = page.locator(".layout-divider:visible");
     const oldSize = await divider.getAttribute("aria-valuenow");
     await divider.press("ArrowLeft");
     assert.notEqual(await divider.getAttribute("aria-valuenow"), oldSize);
@@ -1225,6 +1529,7 @@ async function exercise() {
       result: "<img src=x onerror=alert(1)> ending" });
     const inspector = page.locator("#activityPanel");
     await inspector.locator(":scope > summary").click();
+    await resizeBoundary(page, page.locator(".activity-divider:visible"));
     const side = await inspector.boundingBox();
     const transcript = await page.locator("#scroll").boundingBox();
     assert.ok(side.x >= transcript.x + transcript.width - 1 && side.height >= 500, "Independent activity rail");
@@ -1327,21 +1632,41 @@ async function exercise() {
       await ready();
     }
     assert.equal(await page.getByRole("tab").count(), 8);
+    // A stationary pointer near the end scrolls overflowing tabs, but
+    // cancelling the drag still leaves the original order intact.
+    const strip = page.locator(".layout-tabs");
+    const initialOrder = await page.locator(".layout-title").allTextContents();
+    await page.setViewportSize({width:1024, height:768});
+    const firstTab = page.getByRole("tab").first();
+    await firstTab.scrollIntoViewIfNeeded();
+    const left = await strip.evaluate(el => el.scrollLeft);
+    await page.mouse.move(...await point(firstTab));
+    await page.mouse.down();
+    await page.mouse.move(...await point(strip, .98), {steps:8});
+    await page.waitForFunction(n => document.querySelector(".layout-tabs").scrollLeft > n + 20, left);
+    await page.keyboard.press("Escape");
+    await page.mouse.up();
+    assert.deepEqual(await page.locator(".layout-title").allTextContents(), initialOrder);
+    await page.setViewportSize({width:1340, height:860});
     assert.equal(await layoutButton("grid").count(), 1);
     await layoutButton("grid").click();
     await until(async () => await visiblePanes.count() === 4, "four live feeds");
-    const geometry = await visiblePanes.evaluateAll(panes => panes.map(pane => {
+    const positionsOfPanes = () => visiblePanes.evaluateAll(panes => panes.map(pane => {
       const { x, y, width, height } = pane.getBoundingClientRect();
       return { id: pane.dataset.session, x, y, width, height };
     }));
+    const geometry = await positionsOfPanes();
     for (const key of ["id", "x", "y"])
       assert.equal(new Set(geometry.map(p => p[key])).size, key === "id" ? 4 : 2);
     assert.ok(geometry.every(p => p.width >= 420 && p.height >= 320));
-    assert.equal(await divider.count(), 2);
+    assert.equal(await divider.count(), 3);
     for (const axis of ["horizontal", "vertical"]) {
-      const handle = page.locator('[role=separator][aria-orientation=' + axis + ']:visible');
-      await handle.press(axis === "horizontal" ? "ArrowUp" : "ArrowLeft");
-      assert.ok(Number(await handle.getAttribute("aria-valuenow")) < 50);
+      const handles = page.locator('.layout-divider[role=separator][aria-orientation=' + axis + ']:visible');
+      assert.equal(await handles.count(), axis === "horizontal" ? 2 : 1);
+      for (const handle of await handles.all()) {
+        await handle.press(axis === "horizontal" ? "ArrowUp" : "ArrowLeft");
+        assert.ok(Number(await handle.getAttribute("aria-valuenow")) < 50);
+      }
     }
     await layoutButton("equal").click();
     await layoutButton("pin").click();
@@ -1390,10 +1715,20 @@ async function exercise() {
     assert.equal(await layoutButton("pin").getAttribute("aria-pressed"), "true");
     await layoutButton("pin").click();
     assert.ok(await pinnedClose.isVisible());
+    const closingId = await page.locator("main:has(#prompt)").getAttribute("data-session");
+    const originalPanes = await positionsOfPanes();
+    const closing = originalPanes.find(p => p.id === closingId);
     await pinnedClose.click();
     await until(async () => await visiblePanes.count() === 3, "keep three sessions on closing one");
-    const widths = await visiblePanes.evaluateAll(panes => panes.map(p => p.getBoundingClientRect().width));
-    assert.ok(Math.max(...widths) > 2 * Math.min(...widths));
+    // In a grid of two independent columns, the sibling occupies the
+    // entire vacated column. Neither of the two opposite panes should move.
+    const survivors = await positionsOfPanes();
+    const top = Math.min(...originalPanes.map(p => p.y));
+    const bottom = Math.max(...originalPanes.map(p => p.y + p.height));
+    for (const pane of originalPanes.filter(p => p.id !== closingId)) {
+      const expected = pane.x === closing.x ? {...pane, y:top, height:bottom-top} : pane;
+      assert.deepEqual(survivors.find(p => p.id === pane.id), expected);
+    }
     await layoutButton("single").click();
     for (let i = 4; i > 0; i--) {
       await page.locator(".layout-tab").filter({hasText:"slot-" + i}).locator("[data-layout=close]").click();
@@ -1479,7 +1814,7 @@ async function exercise() {
     await page.locator("#rememberTabs").check();
     const layoutJSON = await page.evaluate(() => sessionStorage.getItem("healix.layout"));
     assert.deepEqual(Object.keys(JSON.parse(layoutJSON)).sort(),
-      ["active", "favorites", "height", "ids", "mode", "pins", "server", "slots", "width"]);
+      ["active", "favorites", "ids", "pins", "rail", "server", "sidebar", "tree"]);
     assert.ok(layoutJSON && !/atlas|migration-plan|release-notes|Batch event|index-refresh/.test(layoutJSON));
     await page.reload();
     await until(async () => await visiblePanes.count() === 2, "restore split after reload");
@@ -1544,6 +1879,7 @@ async function exercise() {
     assert.equal(await page.evaluate(() => window.subscriptions), subscriptions);
     assert.deepEqual(unexpected, []);
     console.log("A changed server identity stopped reconnect before resubscription.");
+    await exerciseSplit(browser, rpc, url);
   } finally {
     db?.close();
     follow?.kill();
