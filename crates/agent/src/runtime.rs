@@ -104,6 +104,7 @@ const PROGRAMS: &[&str] = &[
 pub enum StopKind {
     Completed,
     Incomplete,
+    EmptyAnswer,
     Refused,
     Cancelled,
     /// Stopped at a safe point; continue with an empty input.
@@ -469,6 +470,7 @@ impl Runtime {
         let mut fresh = 0;
         let (mut overflow, mut continued) = (0, 0);
         let mut end = Ending::default();
+        let mut called_tools = false;
         context::begin(s);
         let (mut told, mut bare) = (false, false);
         // Messages whose pictures the next request goes without, and why.
@@ -489,6 +491,10 @@ impl Runtime {
                         let message = Said::new("auto.incomplete").text(self.config.language.interface());
                         out.text.push_str(&format!("\n{message}"));
                         ui.event(AgentEvent::Notice { message });
+                    } else if out.stop == StopKind::Completed && out.text.trim().is_empty() && !called_tools {
+                        // A normal provider stop can still leave a request unanswered.
+                        // Do not turn this into a retryable provider error.
+                        out.stop = StopKind::EmptyAnswer;
                     }
                     return Ok(out);
                 }
@@ -781,6 +787,9 @@ impl Runtime {
             let calls =
                 if limit.is_none() && resp.stop == StopReason::ToolUse { resp.tool_calls.clone() } else { vec![] };
             resp.text = redact(&resp.text);
+            if calls.is_empty() && resp.stop == StopReason::End && resp.text.trim().is_empty() {
+                resp.text.clear();
+            }
             if !(resp.text.is_empty() && calls.is_empty()) {
                 let seq = self.sessions.append(
                     &s.id,
@@ -828,6 +837,7 @@ impl Runtime {
                 out.text = redact(&out.text);
                 continue;
             }
+            called_tools = true;
             end.works();
             self.checkpoint(s, "tools", out.steps)?;
             let looping = match self.execute(s, calls, &ui, cancel, &mut repeats).await {

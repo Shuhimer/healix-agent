@@ -10,6 +10,22 @@ versions follow [Semantic Versioning](https://semver.org/).
 - Inspect a foreground command left by a killed daemon or standalone run
   with `healix task show ID` and request a stop after identity checks.
 
+### Fixed
+
+- Use the local calling directory for new scheduled prompts and monitor
+  investigations. Show the execution directory and denied action counts
+  in schedule commands, including `schedule show NAME`. Restart older
+  daemons before upgrading to database schema 17.
+- Report empty model replies in the CLI, web and JSON. An unanswered
+  `run` without tool work exits with code 1. Preserve completed tool work
+  and warn when its final text is missing.
+
+### Security
+
+- Mask assigned tokens, credentials and service keys in text and structured data.
+  Earlier conversations, exports and backups may still contain exposed values.
+  Rotate affected tokens and credentials. Existing records are unchanged.
+
 ## [0.1.9] - 2027-01-02
 
 ### Changed

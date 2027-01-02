@@ -17,6 +17,13 @@
     ],
     "status": "verified",
     "tests": [
+      "crates/app/src/ops.rs::a_relative_schedule_directory_belongs_to_the_client",
+      "crates/app/tests/operations.rs::local_schedule_runs_in_the_clients_project",
+      "crates/app/tests/operations.rs::local_monitor_investigates_in_the_clients_project",
+      "crates/app/tests/operations.rs::local_monitor_can_choose_an_investigation_folder",
+      "crates/app/tests/operations.rs::local_schedule_reports_denied_actions_without_retry",
+      "crates/storage/src/lib.rs::scheduled_denials_belong_to_the_running_attempt",
+      "crates/ops/tests/engine.rs::an_empty_answer_does_not_spend_a_schedule_retry",
       "crates/ops/src/pressure.rs::pressure_needs_a_valid_sample_and_resumes_after_recovery",
       "crates/storage/tests/maintenance.rs::interrupted_prune_commits_only_complete_batches_and_resumes",
       "crates/ops/tests/engine.rs::a_due_time_is_claimed_with_its_run_or_not_at_all",
@@ -36,6 +43,7 @@
       "Slack, Teams, Telegram and mail were tested against local servers, not the services"
     ],
     "evidence": [
+      "Linux x86_64, temporary home, real daemon and scripted model on df41d70. A delayed schedule and an automatic investigation used the account home. A policy denial had a database record but no count in the completed run. A relative folder reached the daemon unchanged. After the fix the four executable regressions passed with a real daemon or standalone process. The schema 16 upgrade preserved definitions and left unknown counts null. Remote folder selection was checked in a unit test only.",
       "GitHub Actions run 51106132599 (2026-12-22): Linux x86_64 and Windows Server 2025",
       "Local Linux x86_64: scheduled_prompts_follow failed on 8d5523d with identical session IDs and passed after isolation. upgrade_preserves_only passed with bundled SQLite.",
       "Linux x86_64, Rust 1.97.0: healix-ops engine tests for atomic claims, missed runs and prompt restart passed with local SQLite and a fake host"

@@ -52,3 +52,63 @@ fn what_is_left_is_said_beside_the_answer() {
     let id = v["task"].as_str().unwrap();
     assert!(e.ok(&["task", "show", id]).contains("Still open: unfinished steps: 1"));
 }
+
+#[test]
+fn empty_answer_from_a_compatible_server_is_not_script_success() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let e = Env::with(&format!(
+        "[agent]\nauto_title=false\n[providers.local]\nkind='openai_compatible'\nbase_url='http://{}/v1'\nmodels=['test']",
+        listener.local_addr().unwrap()
+    ));
+    let server = std::thread::spawn(move || {
+        let mut s = BufReader::new(listener.accept().unwrap().0);
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") {
+            assert!(s.read_line(&mut head).unwrap() > 0);
+        }
+        let len = head.to_lowercase().lines().find_map(|l| l.strip_prefix("content-length: ")?.parse().ok()).unwrap();
+        s.read_exact(&mut vec![0; len]).unwrap();
+        let body = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        write!(s.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    });
+    let out = e.run(&["--standalone", "--json", "run", "-m", "local/test", "hello"]);
+    let task: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{out:?}"));
+    assert_eq!(task["steps"], 1, "{task}");
+    server.join().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{task}");
+    assert_eq!(task["state"], "failed");
+    assert_eq!(task["error"], "The model returned no answer.");
+    assert_eq!(task["empty_answer"], true);
+}
+
+#[test]
+fn empty_answer_preserves_tool_work_and_does_not_repeat_it() {
+    let e = Env::with("[agent]\nauto_title=false");
+    let script = json!([
+        {"when":"nothing","text":"   "},
+        {"step":0,"tool_calls":[{"name":"glob","arguments":{"pattern":"*"}}]},
+        {"when":"short","step":1,"text":"OK"},
+        {"step":1,"text":""}
+    ]);
+    std::fs::write(e.dir.path().join("script.json"), script.to_string()).unwrap();
+    let run = |prompt: &str| e.run(&["--standalone", "run", prompt]);
+    let plain = run("nothing");
+    assert_eq!(plain.status.code(), Some(1), "{plain:?}");
+    assert!(String::from_utf8_lossy(&plain.stderr).contains("The model returned no answer."));
+    let tools = run("look");
+    assert!(tools.status.success());
+    assert!(String::from_utf8_lossy(&tools.stderr).contains("The model returned no final answer"), "{tools:?}");
+    let task = e.json(&["--standalone", "run", "look"]);
+    assert_eq!(task["steps"], 2);
+    assert_eq!(task["result"], "");
+    assert_eq!(task["empty_answer"], true);
+    let stream = e.ok(&["--standalone", "run", "--stream", "--json", "look"]);
+    let events: Vec<Value> = stream.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(events.iter().filter(|e| e["kind"] == "tool.started").count(), 1);
+    assert!(events.iter().any(|e| e["kind"] == "task.completed" && e["payload"]["empty_answer"] == true));
+    assert_eq!(events.last().unwrap()["empty_answer"], true);
+    let short = e.json(&["--standalone", "run", "short"]);
+    assert_eq!(short["result"], "OK");
+    assert_ne!(short["empty_answer"], true);
+}

@@ -144,6 +144,118 @@ fn scheduled_prompts_and_investigations_are_ordinary_sessions() {
     assert!(e.ok(&["session", "export", session]).contains("I heard you"));
 }
 
+fn project(e: &Env, v: &Value) {
+    let workspace = v["workspace"].as_str().expect("a session folder");
+    assert_eq!(std::fs::canonicalize(workspace).unwrap(), e.work().canonicalize().unwrap(), "{v}");
+}
+
+#[test]
+fn local_schedule_runs_in_the_clients_project() {
+    let e = Env::new();
+    e.daemon();
+    let added = e.ok(&["schedule", "add", "here", "--at", "1s", "--prompt", "hello"]);
+    let session =
+        wait("scheduled session", || list(&e, &["session", "list"]).into_iter().find(|s| s["name"] == "schedule-here"));
+    project(&e, &session);
+    for text in [added, e.ok(&["schedule", "list"]), e.ok(&["schedule", "show", "here"])] {
+        assert!(text.contains("작업 dir"), "{text}");
+    }
+    std::fs::create_dir(e.work().join("nested")).unwrap();
+    let add = e.json(&["schedule", "add", "relative", "--every", "1h", "--prompt", "hello", "-C", "nested"]);
+    let folder = add["spec"]["action"]["cwd"].as_str().unwrap();
+    assert!(std::path::Path::new(folder).is_absolute(), "{add}");
+    assert_eq!(std::fs::canonicalize(folder).unwrap(), e.work().join("nested").canonicalize().unwrap());
+    assert_eq!(e.json(&["schedule", "show", "relative"])["cwd"], folder);
+    assert_eq!(list(&e, &["schedule", "list"]).iter().find(|s| s["name"] == "relative").unwrap()["cwd"], folder);
+    e.ok(&["session", "create", "bound", "-C", "nested"]);
+    let bound = e.json(&[
+        "schedule",
+        "add",
+        "named",
+        "--every",
+        "1h",
+        "--prompt",
+        "hello",
+        "--session",
+        "bound",
+        "-C",
+        "elsewhere",
+    ]);
+    assert_eq!(std::fs::canonicalize(bound["cwd"].as_str().unwrap()).unwrap(), std::fs::canonicalize(folder).unwrap());
+    assert!(bound["spec"]["action"]["cwd"].is_null());
+}
+
+#[test]
+fn local_monitor_can_choose_an_investigation_folder() {
+    let e = Env::new();
+    std::fs::create_dir(e.work().join("sub")).unwrap();
+    let m = e.json(&["--standalone", "monitor", "add", "cpu", "--resources", "--on-event", "investigate", "-C", "sub"]);
+    let folder = std::path::Path::new(m["investigation_cwd"].as_str().unwrap());
+    assert!(folder.is_absolute());
+    assert_eq!(folder.canonicalize().unwrap(), e.work().join("sub").canonicalize().unwrap());
+    assert!(m["spec"]["check"]["cwd"].is_null());
+}
+
+#[test]
+fn local_monitor_investigates_in_the_clients_project() {
+    let e = Env::new();
+    e.daemon();
+    let added = e.ok(&[
+        "monitor",
+        "add",
+        "broken",
+        "--on-event",
+        "investigate",
+        "--interval",
+        "2s",
+        "--failures",
+        "1",
+        "--command",
+        BIN,
+        "no-such-option",
+    ]);
+    let session = wait("incident session", || {
+        let incident = list(&e, &["incident", "list"]).pop()?;
+        let id = e.json(&["incident", "show", incident["id"].as_str()?])["session_id"].as_str()?.to_owned();
+        Some(e.json(&["session", "show", &id]))
+    });
+    project(&e, &session);
+    assert!(added.contains("작업 dir"), "{added}");
+}
+
+#[test]
+fn local_schedule_reports_denied_actions_without_retry() {
+    let e = Env::with("[policy]\ndeny_paths=['**/메모.txt']");
+    e.daemon();
+    e.ok(&[
+        "schedule",
+        "add",
+        "no",
+        "--every",
+        "1h",
+        "--prompt",
+        "메모",
+        "--retries",
+        "1",
+        "-C",
+        e.work().to_str().unwrap(),
+    ]);
+    e.ok(&["schedule", "run", "no"]);
+    let r = wait("run", || list(&e, &["schedule", "history", "no"]).into_iter().find(|r| r["status"] != "running"));
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["attempt"], 1);
+    assert!(!e.work().join("메모.txt").exists());
+    let s = &list(&e, &["schedule", "list"])[0];
+    assert_eq!(s["last_status"], "completed", "{s}");
+    assert!(s["last_error"].is_null());
+    assert_eq!(s["last_denied_count"], 1, "{s}");
+    assert_eq!(r["denied_count"], 1, "{r}");
+    for args in [&["schedule", "list"][..], &["schedule", "history", "no"], &["schedule", "show", "no"]] {
+        let text = e.ok(args);
+        assert!(text.to_ascii_lowercase().contains("denied") && text.contains('1'), "{text}");
+    }
+}
+
 #[test]
 fn definitions_from_files_and_wrong_use() {
     let e = Env::new();

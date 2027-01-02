@@ -268,3 +268,13 @@ test("a grouped notification has one ordered session and cannot carry a decision
     else globalThis.location = previousLocation;
   }
 });
+
+test("empty model responses are visible without replacing tool output or normal answers", () => {
+  const a = timeline({ t: title, budget: () => 12000 });
+  a.push("task.failed", { empty_answer: true, error: "raw fallback" });
+  a.push("tool.completed", { tool: "glob", preview: "sample.txt" });
+  a.push("task.completed", { empty_answer: true });
+  a.push("message.assistant", { text: "OK" });
+  a.push("task.completed", { result: "OK" });
+  assert.deepEqual(a.records.map(r => r.text), ["emptyAnswer", "sample.txt", "noFinalAnswer", "OK"]);
+});

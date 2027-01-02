@@ -59,6 +59,7 @@ pub const CAPABILITIES: &[&str] = &[
     "resources",
     "providers",
     "monitors",
+    "monitor.investigation_cwd",
     "schedules",
     "incidents",
     "reports",

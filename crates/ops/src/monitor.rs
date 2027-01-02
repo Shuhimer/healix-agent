@@ -70,6 +70,9 @@ pub struct Spec {
     pub cooldown_secs: u64,
     #[serde(default)]
     pub on_event: OnEvent,
+    /// For a new investigation requested by an operator, separate from the check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub investigation_cwd: Option<String>,
     /// Remediation action to run when a problem begins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remediate: Option<String>,
@@ -295,7 +298,15 @@ impl Ops {
         for k in ["files", "log", "output"] {
             brief.as_object_mut().map(|o| o.remove(k));
         }
+        let investigation_cwd = (spec.on_event == OnEvent::Investigate).then(|| {
+            spec.maker
+                .as_ref()
+                .map(|m| m.workspace.clone())
+                .or_else(|| spec.investigation_cwd.as_ref().map(PathBuf::from))
+                .or_else(healix_core::settings::session_home)
+        });
         json!({
+            "investigation_cwd": investigation_cwd,
             "id": row["id"], "name": row["name"], "enabled": enabled, "type": spec.check.kind(), "target": tx::fit(&spec.check.target(), 200),
             "description": spec.description, "health": health(&spec, enabled, &state), "interval_secs": spec.interval_secs, "severity": spec.severity,
             "service": spec.service, "on_event": spec.on_event, "remediate": spec.remediate, "cooldown_secs": spec.cooldown_secs,
@@ -387,6 +398,10 @@ impl Ops {
 
     /// Note where the agent works that defines this monitor.
     fn keep_origin(&self, s: &mut Spec, by: &str) -> Result<()> {
+        // An agent cannot nominate the workspace of an investigation.
+        if by.starts_with("agent:") {
+            s.investigation_cwd = None;
+        }
         if let (Some(m), true) = (&s.maker, by.starts_with("agent:")) {
             use Check::*;
             let (tools, what): (&[&str], _) = match &s.check {
@@ -1088,6 +1103,7 @@ impl Ops {
         {
             let who = format!("monitor:{}", spec.name);
             let maker = spec.maker.clone();
+            let cwd = spec.investigation_cwd.clone();
             let pass = self.rt.gate.try_enter();
             tokio::spawn(async move {
                 let _pass = pass;
@@ -1103,7 +1119,7 @@ impl Ops {
                 if !ask || fixed || me.find("incidents", &id).is_ok_and(|i| me.no_investigation(&i).is_some()) {
                     return;
                 }
-                if let Err(e) = me.investigate_as(&id, &who, false, from, maker).await {
+                if let Err(e) = me.investigate_as(&id, &who, false, from, maker, cwd).await {
                     // Said once, or a long problem would fill the history with it.
                     let m = format!("not started: {e:#}");
                     let last = "SELECT message FROM incident_timeline WHERE incident_id=?1 AND kind='investigation' ORDER BY id DESC LIMIT 1";

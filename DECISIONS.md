@@ -118,3 +118,4 @@ Decision, Not chosen, Consequences. Take the next free number in `main` and add 
 | 0109 | [Bound waiting before execution and distinguish uncertain outcomes](docs/adr/0109-request-admission.md) |
 | 0110 | [Reserve writer capacity for leases and outcomes](docs/adr/0110-writer-priority.md) |
 | 0111 | [Identify foreground commands after their owner dies](docs/adr/0111-interrupted-commands.md) |
+| 0112 | [Keep the execution directory and count denied actions per scheduled run](docs/adr/0112-scheduled-prompt-outcomes.md) |
