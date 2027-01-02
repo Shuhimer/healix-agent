@@ -351,3 +351,20 @@ async fn owner_mode_and_other_names_of_a_file_stay() {
     assert_eq!(w.bytes("other"), b"a = 1\nand more of it\n");
     assert_eq!(std::fs::read_dir(&ws).unwrap().count(), 5, "nothing is left over");
 }
+
+#[tokio::test]
+async fn editing_around_a_token_preserves_its_value() {
+    let original = "API_TOKEN=fake987654\nport=8000\n";
+    let w = work(
+        &[("config", original.as_bytes())],
+        &[
+            read("config"),
+            edit("config", "API_TOKEN=[REDACTED]", "API_TOKEN=[REDACTED]\nother=true"),
+            edit("config", "port=8000", "port=8100"),
+        ],
+    )
+    .await;
+    assert!(w.said[0].contains("API_TOKEN=[REDACTED]"));
+    assert!(w.said[1].contains("hidden"));
+    assert_eq!(w.bytes("config"), original.replace("8000", "8100").as_bytes());
+}

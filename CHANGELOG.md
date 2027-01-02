@@ -15,6 +15,12 @@ versions follow [Semantic Versioning](https://semver.org/).
   `run` without tool work exits with code 1. Preserve completed tool work
   and warn when its final text is missing.
 
+### Security
+
+- Mask assigned tokens, credentials and service keys in text and structured data.
+  Earlier conversations, exports and backups may still contain exposed values.
+  Rotate affected tokens and credentials. Existing records are unchanged.
+
 ## [0.1.9] - 2027-01-02
 
 ### Changed

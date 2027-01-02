@@ -852,6 +852,11 @@ Secrets in files are shown to the model as `[REDACTED]`. A change that would wri
 mark in place of the secret is refused. A long file is read in parts, and one that was seen only
 in part cannot be replaced as a whole.
 
+HEALIX masks assignments such as `API_TOKEN`, `botToken`, `CREDENTIALS` and
+`SERVICE_KEY`. Ordinary field names such as `SORT_KEY` remain visible.
+Keep secrets outside the workspace. Rotate any credentials exposed in earlier
+sessions. Updating does not rewrite conversations, backups or exports.
+
 ## Skills, MCP, other agents, memory
 
 [Skills](skills.md) are instructions in Markdown that the agent loads when they
