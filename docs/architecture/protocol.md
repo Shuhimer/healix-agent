@@ -135,6 +135,12 @@ For a loop or task timeout, send `task.resume` with `id` and `reviewed_attempt` 
 attempt shown to the operator. A changed attempt invalidates that decision.
 A daemon without these fields has no limit continuation controls.
 
+A terminal task may include `empty_answer: true` in the task row and event.
+A model that ended without answering or calling tools yields `failed`.
+After tool calls the missing final answer is a warning on `completed`.
+The result remains empty, so clients can show the warning separately
+without treating it as a model reply. Older daemons omit this field.
+
 A task that has ended has `unfinished_steps` and `open_approvals` in `task.get` and in the
 event of its end: how many steps of the session are open, and how many requests of the task
 nobody has decided. They are null if they could not be counted, and absent in lists and from

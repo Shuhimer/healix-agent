@@ -2792,6 +2792,8 @@
 "browser.activityTools" = "Tools"
 "browser.activityRunning" = "Running"
 "browser.activityStopped" = "Stopped"
+"browser.emptyAnswer" = "The model returned no answer."
+"browser.noFinalAnswer" = "The model returned no final answer after tool calls. Review the tool results."
 "browser.activityFailed" = "Failed"
 "browser.activityDone" = "Completed"
 "browser.activityUnknown" = "Last known state"

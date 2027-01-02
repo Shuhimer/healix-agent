@@ -620,6 +620,14 @@ the fields of the JSON result. It has no event sequence number. Read diagnostics
 from stderr and check the exit code even if you receive a completed event.
 A disconnected or interrupted command may end without a summary.
 
+If the model ends without text or tool calls, `run` exits 1 so a script
+can detect the missing answer. HEALIX does not retry an empty answer.
+If the model called tools and then ended without a final answer, the
+task keeps its completed state and reports the missing answer separately.
+Check the tool results before repeating any work. Both cases include
+`"empty_answer": true` in the JSON result. A short reply such as “OK”
+counts as an answer.
+
 Use `healix task pause ID` to hold a queued task until `healix task resume ID`.
 If it is already running, it pauses between steps. Use `healix task cancel ID`
 to cancel it. Once a queued task is cancelled, an earlier queue scan cannot

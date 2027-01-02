@@ -2792,6 +2792,8 @@
 "browser.activityTools" = "도구"
 "browser.activityRunning" = "실행 중"
 "browser.activityStopped" = "중단됨"
+"browser.emptyAnswer" = "모델이 답변을 보내지 않았습니다."
+"browser.noFinalAnswer" = "도구 호출 후 모델이 최종 답변을 보내지 않았습니다. 도구 결과를 확인하세요."
 "browser.activityFailed" = "실패"
 "browser.activityDone" = "완료"
 "browser.activityUnknown" = "마지막 확인 상태"
