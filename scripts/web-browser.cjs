@@ -1646,6 +1646,12 @@ async function exercise() {
 
     await send("too long");
     await deny.waitFor();
+    // Reserve room for a real status strip even on a healthy CI machine.
+    await page.evaluate(() => { window.storageSample = {pressure:"conserve"}; });
+    await page.locator("#health").click();
+    await page.locator("#refreshHealth").click();
+    await page.locator("#connection").waitFor();
+    await page.keyboard.press("Escape");
     // Scroll the proposal independently of the decision controls.
     const pinnedDecision = async () => {
       for (const action of [deny, approve]) {
@@ -1684,6 +1690,7 @@ async function exercise() {
     assert.ok(await approve.isDisabled(), "A request that is not shown in full could be approved");
     await deny.click();
     await state(active.id, "too long");
+    await page.evaluate(() => { window.storageSample = null; });
     assert.equal(fs.existsSync(join(cwd, "long.txt")), false);
     console.log("A double click, drawing again, characters that nobody sees, gaps and a long diff passed.");
 

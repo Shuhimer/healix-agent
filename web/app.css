@@ -1002,3 +1002,22 @@ body {
 .markdown .md-comment { color: var(--sub); }
 .markdown .md-string { color: var(--green); }
 .markdown .md-keyword { color: var(--red); font-weight: 600; }
+
+/* A status strip, latest-message shortcut and open activity pane can
+   otherwise push the action row beyond a short viewport. */
+@container (max-height: 520px) {
+  .layout-panel main:has([data-part="decision"]:not([hidden]) .proposal) [data-part="latest"],
+  .layout-panel main:has([data-part="decision"]:not([hidden]) .proposal) .activity-panel {
+    display: none;
+  }
+  .layout-panel main:has([data-part="decision"]:not([hidden]) .proposal) [data-part="bottom"] {
+    display: flex;
+    flex-direction: column;
+    flex: 0 1 auto;
+    min-height: 0;
+  }
+  .layout-panel [data-part="decision"]:has(.proposal) {
+    margin-bottom: 0;
+    min-height: 0;
+  }
+}
