@@ -486,3 +486,99 @@ fn interrupted_command(daemon: bool) {
         1
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn shell_commands_survive_daemon_loss_across_exec() {
+    for command in
+        ["sleep 438; echo done", "python3 -c 'import time; time.sleep(438)'", "sleep 0.2; exec sleep 438", "sleep 438"]
+    {
+        let e = Env::new();
+        let script = json!([
+            {"when":"probe","step":0,"tool_calls":[{"name":"shell","arguments":{"command":command}}]},
+            {"when":"","text":"Unexpected continuation"}
+        ]);
+        std::fs::write(e.dir.path().join("script.json"), script.to_string()).unwrap();
+        e.ok(&["config", "set", "permissions.allow", r#"["shell"]"#]);
+        let mut owner = e.cmd(&["daemon", "run"]).spawn().unwrap();
+        wait("ready", || e.run(&["daemon", "status"]).status.success().then_some(()));
+        e.ok(&["run", "-C", e.work().to_str().unwrap(), "--background", "probe"]);
+        let db = healix_storage::rusqlite::Connection::open(e.home().join("data/healix.db")).unwrap();
+        if command.contains("exec sleep") {
+            let approval: String = wait("explicit exec approval", || {
+                db.query_row(
+                    "SELECT json_extract(payload,'$.id') FROM session_events WHERE kind='approval.requested'",
+                    [],
+                    |r| r.get(0),
+                )
+                .ok()
+            });
+            e.ok(&["approval", "approve", &approval, "--yes"]);
+        }
+        let (task, pid): (String, u32) = wait(command, || {
+            db.query_row(
+                "SELECT task_id,json_extract(payload,'$.pid') FROM session_events WHERE kind='command.started'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok()
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        let identity = healix_platform::host::process_identity(pid).unwrap();
+        owner.kill().unwrap();
+        owner.wait().unwrap();
+        e.daemon();
+        let t = e.wait_task(&task, "interrupted");
+        let c = &t["interrupted_commands"][0];
+        let stopped = e.run(&["task", "stop-command", &task, c["id"].as_str().unwrap()]);
+        if !stopped.status.success() {
+            let _ = healix_platform::host::stop_verified(pid, &identity);
+        }
+        assert_eq!(c["pid"], pid);
+        assert_eq!(c["state"], "running", "{command}, {identity}");
+        assert!(stopped.status.success(), "{command}: {stopped:?}");
+        wait("stopped", || healix_platform::host::process_identity(pid).is_none().then_some(()));
+        assert!(!e.run(&["task", "stop-command", &task, c["id"].as_str().unwrap()]).status.success());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_background_shell_that_execs_can_still_be_identified() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    let e = Env::new();
+    e.ok(&["--standalone", "session", "create", "workspace"]);
+    // Pause before exec so the database contains the original shell identity.
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "echo ready; read go; exec cat"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    assert_eq!(lines.next().unwrap().unwrap(), "ready");
+    let pid = child.id();
+    let identity = healix_platform::host::process_identity(pid).unwrap();
+    let db = healix_storage::rusqlite::Connection::open(e.home().join("data/healix.db")).unwrap();
+    for (id, saved) in [("own", identity.as_str()), ("stale", "123:other")] {
+        db.execute(
+            "INSERT INTO background_processes VALUES(?1,'workspace','cat',?2,?3,'running',NULL,'t',NULL)",
+            healix_storage::rusqlite::params![id, pid, saved],
+        )
+        .unwrap();
+    }
+    writeln!(input, "go\nafter").unwrap();
+    assert_eq!(lines.next().unwrap().unwrap(), "after");
+    e.daemon();
+    let state = |id: &str| {
+        db.query_row("SELECT state FROM background_processes WHERE id=?1", [id], |r| r.get::<_, String>(0)).unwrap()
+    };
+    assert_eq!(state("stale"), "lost");
+    assert_eq!(state("own"), "orphaned");
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    e.ok(&["daemon", "restart"]);
+    assert_eq!(state("own"), "lost");
+}

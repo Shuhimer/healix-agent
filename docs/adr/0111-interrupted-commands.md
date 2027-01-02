@@ -15,6 +15,21 @@ masked summary and an installation identifier in data/.command-origin.
 All commands share this one file outside the backup. A portable database restored elsewhere must not
 give its new host a signal target.
 
+A shell may replace itself with a new executable after the launch event.
+The PID and creation record survive exec, but the name changes. Using the
+name and whole seconds made live commands appear unknown. Bind the PID to
+an OS-specific creation record instead. Linux uses the kernel boot UUID
+and start ticks from field 22 of /proc/PID/stat. macOS uses the seconds
+and microseconds from PROC_PIDTBSDINFO. Windows uses the full creation
+FILETIME from GetProcessTimes and checks liveness on the same handle.
+Missing or malformed evidence cannot authorize a stop.
+
+Do not upgrade a legacy identity by looking up its PID. Older foreground
+digests cannot prove the new identity and remain unverifiable while the
+PID is present. Background recovery accepts an exact match on both legacy
+fields for display only. A legacy name mismatch remains lost. Never use
+that compatibility check to signal a process. No schema change is needed.
+
 At recovery and on task inspection, report a running command only with a
 matching local record and process identity. Missing information, changed
 identity and unverifiable exits are unknown. A successful stop request

@@ -963,11 +963,12 @@ impl Server {
     }
 
     /// Decide what became of processes of an earlier instance. A process
-    /// number alone proves nothing, so start time and name must match too.
+    /// number alone proves nothing. Match the stored launch identity.
     fn reconcile_processes(&self) -> Result<()> {
         for r in self.rt.db.rows("SELECT * FROM background_processes WHERE state IN ('running','orphaned')", [])? {
-            let pid = r["pid"].as_u64().unwrap_or(0) as u32;
-            let same = healix_platform::host::process_identity(pid).is_some_and(|i| r["identity"] == i.as_str());
+            let pid = r["pid"].as_u64().and_then(|p| u32::try_from(p).ok()).unwrap_or_default();
+            let same =
+                r["identity"].as_str().is_some_and(|saved| healix_platform::host::background_matches(pid, saved));
             let state = if same { "orphaned" } else { "lost" };
             let session = r["session_id"].as_str().unwrap_or("");
             self.rt.db.exec(

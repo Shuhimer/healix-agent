@@ -30,7 +30,7 @@ fn installation(server: &Server, create: bool) -> Option<String> {
 }
 
 impl Server {
-    /// The process name can itself be sensitive. Keep only a digest
+    /// The creation record can identify the boot. Keep only a digest
     /// associated with this particular launch and its masked description.
     fn binding(&self, origin: &str, start: &Value, identity: &str) -> String {
         let data = json!([

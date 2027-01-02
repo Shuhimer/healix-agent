@@ -12,6 +12,9 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Recognize live foreground and background commands after a shell replaces
+  itself with another executable. Keep refusing stops without a verified
+  process identity, including older foreground records.
 - Use the local calling directory for new scheduled prompts and monitor
   investigations. Show the execution directory and denied action counts
   in schedule commands, including `schedule show NAME`. Restart older
