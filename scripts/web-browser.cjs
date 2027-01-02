@@ -520,6 +520,7 @@ async function exerciseSplit(browser, url) {
   assert.equal(await page.locator(".layout-divider:visible").count(), 0);
   assert.deepEqual(errors, []);
   await context.close();
+  for (const id of ids) run("session", "delete", id, "--yes");
   console.log("Pointer, keyboard, touch, independent dividers, live tasks and split restoration passed.");
 }
 
@@ -561,8 +562,9 @@ async function exercise() {
       () => db.prepare("SELECT state FROM agent_tasks WHERE session_id=?").get(demo.id)?.state === "completed",
       "terminal task",
     );
-    const { url, code } = run("web", "login");
     browser = await chromium.launch(process.env.CHROMIUM ? { executablePath: process.env.CHROMIUM } : {});
+    await exerciseSplit(browser, run("web", "status").url);
+    const { url, code } = run("web", "login");
     const context = await browser.newContext({ viewport: { width: 1340, height: 860 }, locale: "en-US" });
     const page = await context.newPage();
     page.setDefaultTimeout(15000);
@@ -1115,6 +1117,29 @@ async function exercise() {
     await page.setViewportSize({ width: 360, height: 400 });
     await promptBox.focus();
     assert.ok(await page.locator("#scroll").evaluate(el => el.clientHeight >= 165));
+    // On a phone a health warning hides the tab strip as soon as the
+    // composer takes focus. Do not wait a frame to reclaim that height.
+    const phone = await page.evaluate(async () => {
+      const prompt = document.getElementById("prompt");
+      const notice = document.getElementById("connection");
+      const hidden = notice.hidden;
+      prompt.blur();
+      notice.hidden = false;
+      const panes = document.querySelector(".layout-panes");
+      await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+      notice.hidden = false;
+      const before = panes.clientHeight;
+      prompt.focus();
+      const result = {
+        before, after: panes.clientHeight, panel: prompt.closest(".layout-panel").clientHeight,
+        transcript: document.getElementById("scroll").clientHeight,
+      };
+      notice.hidden = hidden;
+      return result;
+    });
+    assert.ok(phone.after > phone.before, "Focusing the composer hides the tab strip");
+    assert.equal(phone.panel, phone.after, "Panel must fill the space immediately");
+    assert.ok(phone.transcript >= 165);
     assert.ok(await page.locator("#send").evaluate(el => el.getBoundingClientRect().bottom <= 400));
     await page.setViewportSize({ width: 360, height: 780 });
     await page.locator("#theme").click();
@@ -1879,7 +1904,6 @@ async function exercise() {
     assert.equal(await page.evaluate(() => window.subscriptions), subscriptions);
     assert.deepEqual(unexpected, []);
     console.log("A changed server identity stopped reconnect before resubscription.");
-    await exerciseSplit(browser, url);
   } finally {
     db?.close();
     follow?.kill();
