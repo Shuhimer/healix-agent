@@ -328,6 +328,8 @@ pub struct TaskSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_truncated: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty_answer: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt: Option<i64>,
     pub error: String,
 }

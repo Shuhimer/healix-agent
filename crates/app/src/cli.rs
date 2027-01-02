@@ -1426,6 +1426,9 @@ pub struct MonitorSpecArgs {
     pub cooldown: Option<u64>,
     #[arg(long, value_enum)]
     pub on_event: Option<OnEvent>,
+    /// Working directory
+    #[arg(long, short = 'C', value_name = "DIR", requires = "on_event")]
+    pub cwd: Option<String>,
     /// Name of a remediation action to run
     #[arg(long)]
     pub remediate: Option<String>,
@@ -1510,6 +1513,9 @@ pub struct ScheduleSpecArgs {
 #[derive(Debug, Subcommand, Clone)]
 pub enum ScheduleCmd {
     List,
+    Show {
+        name: String,
+    },
     Add {
         name: String,
         #[command(flatten)]

@@ -440,7 +440,7 @@ impl Ops {
     /// Give the agent an incident to look into. Automatic requests are limited.
     /// `from`: of the monitor that wants it, if an agent has made that.
     pub async fn investigate(&self, key: &str, by: &str, asked: bool, from: Option<Origin>) -> Result<Value> {
-        self.investigate_as(key, by, asked, from, None).await
+        self.investigate_as(key, by, asked, from, None, None).await
     }
     /// `maker`: the session that made this monitor. The one that investigates
     /// gets no more rights.
@@ -451,6 +451,7 @@ impl Ops {
         asked: bool,
         from: Option<Origin>,
         maker: Option<Maker>,
+        cwd: Option<String>,
     ) -> Result<Value> {
         let i = self.find("incidents", key)?;
         let id = text(&i, "id").to_string();
@@ -543,7 +544,7 @@ impl Ops {
                 key: format!("{id}-{n}"),
                 session,
                 within,
-                cwd: maker.as_ref().map(|m| m.dir("")),
+                cwd: maker.as_ref().map(|m| m.dir("")).or(cwd),
                 maker,
                 name: format!("incident: {}", tx::fit(text(&i, "title"), 60)),
                 text: text_,

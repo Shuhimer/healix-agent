@@ -633,8 +633,7 @@ impl Server {
             return Ok(w["path"].as_str().unwrap_or_default().into());
         }
         if cwd.is_empty() {
-            let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
-            return home.or_else(|| std::env::current_dir().ok()).context(Said::new("e.no_working_directory"));
+            return healix_core::settings::session_home().context(Said::new("e.no_working_directory"));
         }
         let p = healix_agent::tool::resolve(Path::new("."), cwd);
         if !p.is_absolute() {

@@ -151,7 +151,7 @@ impl Ops {
             .rt
             .db
             .row(
-                "SELECT status,detail FROM schedule_runs WHERE schedule_id=?1 ORDER BY started_at DESC LIMIT 1",
+                "SELECT status,detail,denied_count FROM schedule_runs WHERE schedule_id=?1 ORDER BY started_at DESC LIMIT 1",
                 [text(r, "id")],
             )
             .ok()
@@ -165,14 +165,25 @@ impl Ops {
             When::EverySecs(n) => format!("every {n}s"),
             When::At(t) => format!("at {t}"),
         };
+        // A named session already has a workspace. A missing path in an
+        // existing definition still means the host account's home.
+        let cwd = match &s.action {
+            Action::Prompt { session, cwd, .. } => session
+                .as_deref()
+                .and_then(|name| self.rt.sessions.get(name).ok())
+                .map(|info| PathBuf::from(info.workspace))
+                .or_else(|| cwd.as_deref().filter(|p| !p.is_empty()).map(|p| resolve(std::path::Path::new("."), p)))
+                .or_else(healix_core::settings::session_home),
+            _ => None,
+        };
         let what = match &s.action {
             Action::Prompt { prompt, .. } => format!("prompt: {}", tx::fit(prompt.lines().next().unwrap_or(""), 80)),
             Action::Report { kind } => format!("report: {kind}"),
             Action::Remediation { action } => format!("action: {action}"),
         };
-        json!({"id": r["id"], "name": r["name"], "enabled": r["enabled"] == 1, "type": "schedule", "when": when, "what": what, "target": what,
+        json!({"id": r["id"], "name": r["name"], "enabled": r["enabled"] == 1, "type": "schedule", "cwd": cwd, "when": when, "what": what, "target": what,
             "next_run": r["next_run"], "next_run_at": r["next_run"], "last_run": r["last_run"], "last_run_at": r["last_run"],
-            "last_status": last["status"], "last_error": if last["status"] == "failed" { last["detail"].clone() } else { Value::Null }, "spec": s})
+            "last_status": last["status"], "last_denied_count": last["denied_count"], "last_error": if last["status"] == "failed" { last["detail"].clone() } else { Value::Null }, "spec": s})
     }
 
     pub fn schedules(&self) -> Result<Vec<Value>> {
@@ -425,8 +436,8 @@ impl Ops {
             };
             let status = if skip.is_some() { "skipped" } else { "running" };
             let written = c.execute(
-                "INSERT INTO schedule_runs(id,schedule_id,due_at,status,detail,started_at,finished_at)
-                 VALUES(?1,?2,?3,?4,?5,?6,CASE WHEN ?4='skipped' THEN ?6 END)",
+                "INSERT INTO schedule_runs(id,schedule_id,due_at,status,detail,started_at,finished_at,denied_count)
+                 VALUES(?1,?2,?3,?4,?5,?6,CASE WHEN ?4='skipped' THEN ?6 END,0)",
                 params![run, id, fmt_time(due), status, skip.unwrap_or_default(), fmt_time(t)],
             )?;
             anyhow::ensure!(written == 1, Said::new("e.schedule_run_not_recorded"));
@@ -453,8 +464,8 @@ impl Ops {
         let (sid, id) = (text(r, "id").to_string(), new_id("run"));
         let own = self.own(&id);
         let n = self.rt.db.exec(
-            "INSERT OR IGNORE INTO schedule_runs(id,schedule_id,due_at,status,started_at)
-             SELECT ?1,?2,?3,'running',?4 WHERE NOT EXISTS (SELECT 1 FROM schedule_runs WHERE schedule_id=?2 AND status='running')",
+            "INSERT OR IGNORE INTO schedule_runs(id,schedule_id,due_at,status,started_at,denied_count)
+             SELECT ?1,?2,?3,'running',?4,0 WHERE NOT EXISTS (SELECT 1 FROM schedule_runs WHERE schedule_id=?2 AND status='running')",
             params![id, sid, fmt_time(due), now()],
         )?;
         if n == 0 {
@@ -569,7 +580,9 @@ impl Ops {
                 // Another attempt creates another task. Respect cancellation
                 // and leave a potentially changed system for a person to check.
                 match text(&t, "state") {
-                    "failed" if t["limit_kind"].is_string() => Ok(("failed", detail.to_string())),
+                    "failed" if t["limit_kind"].is_string() || t["empty_answer"] == true => {
+                        Ok(("failed", detail.to_string()))
+                    }
                     "interrupted" => Ok(("interrupted", detail.to_string())),
                     "cancelled" => Ok(("cancelled", detail.to_string())),
                     _ => bail!(detail),

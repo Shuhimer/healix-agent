@@ -255,10 +255,16 @@ impl Printer {
                 }
                 t
             }
+            "task.completed" if p["empty_answer"] == true && !self.all && p["background"] != true => {
+                yellow(&self.lang.t("browser.noFinalAnswer"))
+            }
             "task.completed" if !self.all && p["background"] != true && p["pending_save"] == true => String::new(),
             "task.completed" if self.all || p["background"] == true => {
                 let done = [("id", &*crate::view::short(&p["id"])), ("title", &*s("title"))];
-                let left = self.lang.left_over(p).map_or(String::new(), |l| format!("\n  {}", yellow(&l)));
+                let mut left = self.lang.left_over(p).map_or(String::new(), |l| format!("\n  {}", yellow(&l)));
+                if p["empty_answer"] == true {
+                    left.push_str(&format!("\n  {}", yellow(&self.lang.t("browser.noFinalAnswer"))));
+                }
                 format!("{} {}{left}", green("✓"), self.lang.tf("chat.note.task_completed", &done))
             }
             "task.failed" if p["limit_kind"].is_string() => {
@@ -272,7 +278,12 @@ impl Printer {
                 yellow(&line)
             }
             "task.failed" => {
-                format!("{} {}", red(&format!("✗ {}", self.lang.t("chat.note.failed"))), self.lang.reason(&s("error")))
+                let why = if p["empty_answer"] == true {
+                    self.lang.t("browser.emptyAnswer")
+                } else {
+                    self.lang.reason(&s("error"))
+                };
+                format!("{} {why}", red(&format!("✗ {}", self.lang.t("chat.note.failed"))))
             }
             "task.progress" if p["state"] == "cancelled" => {
                 format!("{} {}", yellow(crate::view::symbol("■", "[!]")), s("error"))

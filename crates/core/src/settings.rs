@@ -309,6 +309,11 @@ fn home() -> Option<PathBuf> {
     std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from)
 }
 
+/// The host account's default directory for sessions without an explicit path.
+pub fn session_home() -> Option<PathBuf> {
+    home().or_else(|| std::env::current_dir().ok())
+}
+
 /// `~/x` as an absolute path.
 pub fn expand_home(p: &str) -> PathBuf {
     match (p.strip_prefix("~/"), home()) {

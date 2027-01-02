@@ -42,6 +42,19 @@ on older servers and for sessions that do not need inference.
 | agent, process, client, workspace, memory, learning, skill, tool, provider, resource, audit, policy | listing and what the command of the same name does |
 | monitor, schedule, incident, remediation, notification, report | the same functions the agent's tools use |
 
+### Scheduled prompts and investigations
+
+In `schedule.create` the prompt action can include an absolute host `cwd`.
+An explicit session uses its own workspace. The schedule response and
+`schedule.list` include `cwd` and `last_denied_count`. Each `schedule.runs`
+entry includes `denied_count`. Treat a missing or null count as unknown.
+The count is independent of completion and does not change retries.
+
+With capability `monitor.investigation_cwd`, an operator can set
+`spec.investigation_cwd` for new automatic investigation sessions.
+This field leaves the check's directory and maker limits unchanged.
+Clients omit the field on older daemons.
+
 ### Dashboard task pages
 
 With capability `live_sessions`, observers and operators can call
@@ -134,6 +147,12 @@ and `can_resume`. The task, page and event carry the same fields.
 For a loop or task timeout, send `task.resume` with `id` and `reviewed_attempt` equal to the
 attempt shown to the operator. A changed attempt invalidates that decision.
 A daemon without these fields has no limit continuation controls.
+
+A terminal task may include `empty_answer: true` in the task row and event.
+A model that ended without answering or calling tools yields `failed`.
+After tool calls the missing final answer is a warning on `completed`.
+The result remains empty, so clients can show the warning separately
+without treating it as a model reply. Older daemons omit this field.
 
 A task that has ended has `unfinished_steps` and `open_approvals` in `task.get` and in the
 event of its end: how many steps of the session are open, and how many requests of the task

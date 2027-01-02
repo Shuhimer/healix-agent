@@ -620,6 +620,14 @@ the fields of the JSON result. It has no event sequence number. Read diagnostics
 from stderr and check the exit code even if you receive a completed event.
 A disconnected or interrupted command may end without a summary.
 
+If the model ends without text or tool calls, `run` exits 1 so a script
+can detect the missing answer. HEALIX does not retry an empty answer.
+If the model called tools and then ended without a final answer, the
+task keeps its completed state and reports the missing answer separately.
+Check the tool results before repeating any work. Both cases include
+`"empty_answer": true` in the JSON result. A short reply such as “OK”
+counts as an answer.
+
 Use `healix task pause ID` to hold a queued task until `healix task resume ID`.
 If it is already running, it pauses between steps. Use `healix task cancel ID`
 to cancel it. Once a queued task is cancelled, an earlier queue scan cannot
@@ -677,6 +685,23 @@ healix schedule add nightly --cron "0 2 * * *" --timezone Asia/Seoul --prompt "c
 healix incident list
 healix report weekly --format html
 ```
+
+When adding a local prompt schedule, the default directory is where you run
+`healix schedule add`. A relative `-C` resolves there. With `--session NAME`
+the session's folder takes precedence over `-C`. A new local monitor with
+`--on-event investigate` also starts new investigation sessions in the
+directory where you added the monitor. Use `-C` to select a different
+investigation directory. This does not relocate its checks.
+With `--remote` the default is the remote account's home. Supply an absolute
+remote path to select another directory for a prompt. Existing definitions
+keep their directories.
+
+Check the directory with `healix schedule list` or `healix schedule show NAME`.
+A prompt may complete with denied actions. Check DENIED in the list or in
+`healix schedule history NAME`. A denial alone never triggers a retry.
+JSON includes `cwd` and `last_denied_count` for a schedule and `denied_count`
+for each run. Older runs have no count. Stop an older daemon before upgrading
+to schema 17 and start it again with the new executable.
 
 Each scheduled prompt has its own session. Changing the working directory
 starts a fresh session on the next run and leaves the earlier conversation

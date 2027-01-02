@@ -2073,9 +2073,18 @@ async fn a_failed_event_acknowledgement_rolls_back_the_incident() {
 
 #[tokio::test]
 async fn a_limit_does_not_spend_a_schedule_retry() {
+    no_retry(json!({"state":"failed", "limit_kind":"tokens", "error":"token limit"})).await;
+}
+
+#[tokio::test]
+async fn an_empty_answer_does_not_spend_a_schedule_retry() {
+    no_retry(json!({"state":"failed", "empty_answer":true, "error":"The model returned no answer."})).await;
+}
+
+async fn no_retry(answer: Value) {
     let d = dir();
     let r = Rig::new(d.path(), "");
-    *r.host.answer.lock().unwrap() = json!({"state":"failed", "limit_kind":"tokens", "error":"token limit"});
+    *r.host.answer.lock().unwrap() = answer;
     r.call(
         "schedule.create",
         json!({"spec":{"name":"budget","when":{"every_secs":600},"retries":2,
