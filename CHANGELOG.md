@@ -5,6 +5,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.9] - 2027-01-02
+
 ### Changed
 
 - Let backups wait briefly for a transcript deletion before taking a snapshot.
