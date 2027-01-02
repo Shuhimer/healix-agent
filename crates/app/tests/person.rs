@@ -1725,13 +1725,15 @@ fn only_what_ends_a_turn_is_copied() {
     let t = with_clipboard(&e, &path, false, &[]);
     t.wait("/help lists commands");
     t.line("look");
-    t.wait("Found it.");
+    // A streamed delta can arrive before the corresponding history row.
+    // Check both the visible text and completion before copying a finished turn.
+    t.wait_until("first answer complete", |s| s.contains("Found it.") && !s.contains("Esc interrupts"));
     t.line("/copy");
     content("Found it.");
     t.line("/copy 2");
     t.wait("There are only 1 answers");
     t.line("long");
-    t.wait("f, and the second.");
+    t.wait_until("continued answer complete", |s| s.contains("f, and the second.") && !s.contains("Esc interrupts"));
     t.line("/copy");
     content("The first half, and the second.");
     std::fs::write(clip.join("content"), "").unwrap();
