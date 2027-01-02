@@ -266,10 +266,10 @@ async function resizeBoundary(page, handle) {
 
 // Real pointer capture and hit testing. All four sessions stay attached during
 // layout changes, even when a compact viewport temporarily hides three of them.
-async function exerciseSplit(browser, rpc, url) {
+async function exerciseSplit(browser, url) {
   const names = ["cache-audit", "index-sync", "benchmarks", "rollout"];
   const ids = [];
-  for (const name of names) ids.push((await rpc("session.create", { name, cwd })).id);
+  for (const name of names) ids.push(run("session", "create", name, "-C", cwd).id);
   const desktop = { width: 1560, height: 980 };
   const context = await browser.newContext({ viewport: desktop, locale: "en-US", hasTouch: true });
   const page = await context.newPage();
@@ -1879,7 +1879,7 @@ async function exercise() {
     assert.equal(await page.evaluate(() => window.subscriptions), subscriptions);
     assert.deepEqual(unexpected, []);
     console.log("A changed server identity stopped reconnect before resubscription.");
-    await exerciseSplit(browser, rpc, url);
+    await exerciseSplit(browser, url);
   } finally {
     db?.close();
     follow?.kill();
