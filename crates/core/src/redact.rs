@@ -116,8 +116,8 @@ pub fn redact_json(value: &serde_json::Value) -> serde_json::Value {
         Value::Object(o) => Value::Object(
             o.iter()
                 .map(|(k, v)| {
-                    let sensitive = assigned::sensitive_field(k);
-                    let v = if sensitive && v.is_string() { Value::String(MASK.into()) } else { redact_json(v) };
+                    let sensitive = v.as_str().is_some_and(|s| assigned::sensitive_field(k, s));
+                    let v = if sensitive { Value::String(MASK.into()) } else { redact_json(v) };
                     (k.clone(), v)
                 })
                 .collect(),
@@ -367,6 +367,83 @@ mod token_tests {
     }
 
     #[test]
+    fn credential_assignments_and_streams() {
+        let mut leaks = vec![];
+        for (name, value) in [
+            ("STRIPE_KEY", "synthetic"),
+            ("ENCRYPTION_KEY", "synthetic"),
+            ("DB_PASS", "testpass"),
+            ("redis_pass", "testpass"),
+            ("PASSPHRASE", "synthetic"),
+            ("passphrase", "synthetic"),
+            ("TOKEN_GITHUB", "synthetic"),
+            ("TOKEN_BUILD_SERVER", "synthetic"),
+            ("CUSTOM_VENDOR_KEY", "Fake1234567890abcd"),
+            ("CLOUD_KEY", "abcdef0123456789"),
+        ] {
+            let assignment = format!("{name}={value}");
+            let json = json!([{(name):value}]);
+            if redact(&assignment) != format!("{name}={MASK}")
+                || redact_json(&json)[0][name] != MASK
+                || redact(&json.to_string()).contains(value)
+            {
+                leaks.push(name);
+            }
+            let mut preview = Preview::default();
+            let streamed: String = assignment.chars().map(|c| preview.push(&c.to_string())).collect();
+            if !format!("{name}=").starts_with(&streamed) {
+                leaks.push(name);
+            }
+        }
+        assert!(leaks.is_empty(), "{leaks:?}");
+        assert_eq!(redact(r#"PASSPHRASE="a fake sentence""#), r#"PASSPHRASE="[REDACTED]""#);
+        assert_eq!(redact("TOKEN_GITHUB=${TOKEN_GITHUB:-synthetic}"), "TOKEN_GITHUB=${TOKEN_GITHUB:-[REDACTED]}");
+    }
+
+    #[test]
+    fn ambiguous_environment_names_are_not_always_credentials() {
+        for name in [
+            "PRIMARY_KEY",
+            "FOREIGN_KEY",
+            "SORT_KEY",
+            "PUBLIC_KEY",
+            "SSH_PUBLIC_KEY",
+            "key",
+            "max_tokens",
+            "token_count",
+            "TOKEN_COUNT",
+            "TOKEN_LIMIT",
+            "custom_key",
+            "BYPASS",
+        ] {
+            let value = "Fake1234567890abcd";
+            let s = format!("{name}={value}");
+            let json = json!({(name):value});
+            assert_eq!(redact(&s), s);
+            assert_eq!(redact_json(&json), json);
+        }
+        for name in ["STRIPE_KEY", "DB_PASS", "PASSPHRASE", "TOKEN_GITHUB", "CUSTOM_KEY"] {
+            let json = json!({(name):"${ENV_TOKEN_123456789}"});
+            assert_eq!(redact_json(&json), json);
+        }
+        for s in [
+            "CUSTOM_KEY=city",
+            "CUSTOM_KEY=some_field_name_here",
+            "CUSTOM_KEY=1234567890123456",
+            "pub passphrase: String,",
+            "db_pass: str",
+            "TOKEN_GITHUB: Option<String>",
+            "let passphrase = read_passphrase()?",
+            "const STRIPE_KEY = process.env.STRIPE_KEY;",
+            "DB_PASS=${DB_PASS}",
+            "TOKEN_GITHUB=${{ secrets.TOKEN_GITHUB }}",
+            "CUSTOM_KEY=${APP_TOKEN_123456}",
+        ] {
+            assert_eq!(redact(s), s);
+        }
+    }
+
+    #[test]
     fn token_usage_types_and_non_secret_keys() {
         for s in [
             "max_tokens=4096",
@@ -386,7 +463,7 @@ mod token_tests {
         ] {
             assert_eq!(redact(s), s);
         }
-        // A key can name an index, order or field. Only explicit credential key families qualify.
+        // A key can name an index, order or field.
         for name in [
             "PRIMARY_KEY",
             "FOREIGN_KEY",

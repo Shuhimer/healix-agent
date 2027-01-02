@@ -25,6 +25,9 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Security
 
+- Mask passphrases, names such as `DB_PASS` and `TOKEN_GITHUB`, Stripe and
+  encryption keys, and likely secrets in other uppercase `*_KEY` assignments.
+  Rotate affected credentials if they appeared in previous sessions.
 - Mask assigned tokens, credentials and service keys in text and structured data.
   Earlier conversations, exports and backups may still contain exposed values.
   Rotate affected tokens and credentials. Existing records are unchanged.

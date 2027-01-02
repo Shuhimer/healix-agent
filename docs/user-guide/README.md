@@ -864,8 +864,13 @@ Secrets in files are shown to the model as `[REDACTED]`. A change that would wri
 mark in place of the secret is refused. A long file is read in parts, and one that was seen only
 in part cannot be replaced as a whole.
 
-HEALIX masks assignments such as `API_TOKEN`, `botToken`, `CREDENTIALS` and
-`SERVICE_KEY`. Ordinary field names such as `SORT_KEY` remain visible.
+HEALIX masks values assigned to names such as `API_TOKEN`, `botToken`,
+`CREDENTIALS`, `SERVICE_KEY`, `PASSPHRASE`, `DB_PASS`, `TOKEN_GITHUB`,
+`STRIPE_KEY` and `ENCRYPTION_KEY`. For other uppercase names ending in
+`_KEY`, it also looks for long values containing both letters and digits or
+a mix of uppercase and lowercase letters. This can miss short keys.
+Names such as `PRIMARY_KEY`, `FOREIGN_KEY`, `SORT_KEY` and `PUBLIC_KEY`
+do not trigger masking by themselves.
 Keep secrets outside the workspace. Rotate any credentials exposed in earlier
 sessions. Updating does not rewrite conversations, backups or exports.
 

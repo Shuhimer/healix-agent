@@ -1,7 +1,10 @@
 //! Only publish a prefix that can still match the final, redacted answer.
 //! After a credential introducer the complete message is authoritative.
 //! We cannot publish a mask early: a later character may change the match.
-use super::{KNOWN, assigned::SENSITIVE};
+use super::{
+    KNOWN,
+    assigned::{EXTRA, SENSITIVE},
+};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -9,12 +12,12 @@ use std::sync::LazyLock;
 // ordinary redaction. Key names and URL user names may span many batches.
 static START: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r#"\b(?:[spr]k-|gh[pousr]_|xox[abprs]-|AKIA|eyJ)|-----BEGIN |(?i:\b(?:Bearer|Basic)\s)|://[^/\s:@]+:|(?i:{SENSITIVE})(?:\\*["'])?\s*[:=]"#
+        r#"\b(?:[spr]k-|gh[pousr]_|xox[abprs]-|AKIA|eyJ)|-----BEGIN |(?i:\b(?:Bearer|Basic)\s)|://[^/\s:@]+:|(?i:{SENSITIVE}|{EXTRA})(?:\\*["'])?\s*[:=]"#
     )).expect("static pattern")
 });
 static PENDING: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r#"(?:\b(?:[spr]k?|gh?[pousr]?|xo?x?[abprs]?|AK?I?|ey?)|-{{1,5}}(?:B(?:E(?:G(?:I(?:N)?)?)?)?)?|://[^/\s:@]*|(?i:{SENSITIVE})\\*["']?\s*)\z"#
+        r#"(?:\b(?:[spr]k?|gh?[pousr]?|xo?x?[abprs]?|AK?I?|ey?)|-{{1,5}}(?:B(?:E(?:G(?:I(?:N)?)?)?)?)?|://[^/\s:@]*|(?i:{SENSITIVE}|{EXTRA})\\*["']?\s*)\z"#
     )).expect("static pattern")
 });
 

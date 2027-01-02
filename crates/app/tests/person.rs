@@ -2364,7 +2364,9 @@ fn assigned_tokens_stay_out_of_requests_output_and_storage() {
     use std::sync::{Arc, Mutex};
     let e = Env::new();
     let secret = "fake987654";
-    fs::write(e.work().join("sample.txt"), format!("API_TOKEN={secret}\n")).unwrap();
+    let names = ["API_TOKEN", "STRIPE_KEY", "ENCRYPTION_KEY", "DB_PASS", "PASSPHRASE", "TOKEN_GITHUB"];
+    let file = names.iter().map(|n| format!("{n}={secret}\n")).collect::<String>();
+    fs::write(e.work().join("sample.txt"), file).unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
     let cfg = e.home().join("config/settings.json");
@@ -2398,7 +2400,7 @@ fn assigned_tokens_stay_out_of_requests_output_and_storage() {
             log.lock().unwrap().push(req);
             let calls = [
                 ("read", json!({"path":"sample.txt"})),
-                ("grep", json!({"pattern":"API_TOKEN","glob":"sample.txt"})),
+                ("grep", json!({"pattern":names.join("|"),"glob":"sample.txt"})),
                 ("shell", json!({"command":"cat sample.txt"})),
             ];
             let msg = if let Some((name, args)) = calls.get(tools) {
@@ -2466,4 +2468,8 @@ fn assigned_tokens_stay_out_of_requests_output_and_storage() {
     }
     assert!(leaks.is_empty(), "{leaks:?}");
     assert!(messages.len() >= 3 && messages.iter().all(|m| m.contains("API_TOKEN=[REDACTED]")), "{messages:?}");
+    for name in names {
+        let expected = format!("{name}=[REDACTED]");
+        assert!(messages.iter().all(|m| m.contains(&expected)), "{name} in {messages:?}");
+    }
 }

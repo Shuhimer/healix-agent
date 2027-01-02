@@ -1113,8 +1113,12 @@ healix hooks allow       # 거부는 forbid, 대화에서는 /hooks allow
 파일 속 비밀 값은 모델에게 `[REDACTED]`로 보이며, 이 표시가 비밀 값 자리에 저장되는 변경은
 거부합니다. 긴 파일은 나누어 읽고, 일부만 본 파일은 통째로 덮어쓸 수 없습니다.
 
-`API_TOKEN`, `botToken`, `CREDENTIALS`, `SERVICE_KEY` 등에 대입된 값은 가립니다.
-`SORT_KEY` 같은 일반 필드의 값은 그대로 보입니다. 비밀 값은 작업 폴더 밖에 보관하세요.
+`API_TOKEN`, `botToken`, `CREDENTIALS`, `SERVICE_KEY`, `PASSPHRASE`, `DB_PASS`,
+`TOKEN_GITHUB`, `STRIPE_KEY`, `ENCRYPTION_KEY` 등에 대입된 값은 가립니다.
+그 밖에 `_KEY`로 끝나는 대문자 이름은 값이 길면서 영문과 숫자 또는 대문자와 소문자가
+섞여 있으면 가립니다. 짧은 키는 놓칠 수 있습니다. `PRIMARY_KEY`, `FOREIGN_KEY`,
+`SORT_KEY`, `PUBLIC_KEY`는 이름만으로 값을 가리지 않습니다.
+비밀 값은 작업 폴더 밖에 보관하세요.
 이전 세션에서 노출된 토큰이나 인증 정보는 교체하세요. 업데이트해도 기존 대화와 백업,
 내보낸 파일은 바뀌지 않습니다.
 
