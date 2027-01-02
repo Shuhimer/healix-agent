@@ -2355,3 +2355,113 @@ fn one_file_review_requires_a_fresh_confirmation() {
     e.ok(&["session", "redo", &id]);
     assert!(file.exists());
 }
+
+#[test]
+fn assigned_tokens_stay_out_of_requests_output_and_storage() {
+    use std::fs;
+    use std::sync::{Arc, Mutex};
+    let e = Env::new();
+    let secret = "fake987654";
+    fs::write(e.work().join("sample.txt"), format!("API_TOKEN={secret}\n")).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let cfg = e.home().join("config/settings.json");
+    let model = format!(
+        "[model]\nprovider='p'\nname='m'\n[providers.p]\nkind='openai_compatible'\nbase_url='{url}'\nsupports_streaming=false\nmax_retries=0\n"
+    );
+    fs::write(&cfg, healix_core::Config::convert_toml(&model, &cfg).unwrap().to_string()).unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let log = requests.clone();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        for mut socket in listener.incoming().flatten() {
+            let mut r = BufReader::new(&socket);
+            let mut length = 0;
+            for line in r.by_ref().lines() {
+                let line = line.unwrap().to_ascii_lowercase();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some(l) = line.strip_prefix("content-length:") {
+                    length = l.trim().parse().unwrap();
+                }
+            }
+            if length == 0 {
+                break;
+            }
+            let mut body = vec![0; length];
+            r.read_exact(&mut body).unwrap();
+            let req: Value = serde_json::from_slice(&body).unwrap();
+            let tools = req["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").count();
+            log.lock().unwrap().push(req);
+            let calls = [
+                ("read", json!({"path":"sample.txt"})),
+                ("grep", json!({"pattern":"API_TOKEN","glob":"sample.txt"})),
+                ("shell", json!({"command":"cat sample.txt"})),
+            ];
+            let msg = if let Some((name, args)) = calls.get(tools) {
+                json!({"role":"assistant","tool_calls":[{"id":format!("id{tools}"),"type":"function","function":{"name":name,"arguments":args.to_string()}}]})
+            } else {
+                json!({"role":"assistant","content":"checked"})
+            };
+            let reply = json!({"choices":[{"message":msg,"finish_reason":"stop"}]}).to_string();
+            let _ = write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+        }
+    });
+    e.daemon();
+    let output = e.run(&["run", "--stream", "--json", "check sample"]);
+    drop(std::net::TcpStream::connect(addr).unwrap());
+    server.join().unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let result: Value = serde_json::from_str(stdout.lines().last().unwrap_or("null")).unwrap();
+    assert!(
+        output.status.success() && result["result"] == "checked",
+        "{result} {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let export = e.ok(&["session", "export", result["session"].as_str().unwrap()]);
+    let requests = requests.lock().unwrap();
+    let messages = requests
+        .iter()
+        .flat_map(|r| r["messages"].as_array().unwrap())
+        .filter(|m| m["role"] == "tool")
+        .map(|m| m["content"].to_string())
+        .collect::<Vec<_>>();
+    let mut leaks = vec![];
+    for (place, text) in [
+        ("request", json!(*requests).to_string()),
+        ("terminal", stdout),
+        ("stderr", String::from_utf8_lossy(&output.stderr).into_owned()),
+        ("export", export),
+    ] {
+        if text.contains(secret) {
+            leaks.push(place.to_string());
+        }
+    }
+    let data = e.home().join("data");
+    let mut files = vec![data.join("healix.db"), data.join("healix.db-wal")];
+    let mut dirs = vec![data];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                dirs.push(p);
+            } else if p.extension().is_some_and(|x| x == "jsonl") {
+                files.push(p);
+            }
+        }
+    }
+    assert!(files.len() > 2);
+    for p in files {
+        let bytes = fs::read(&p).unwrap();
+        if bytes.windows(secret.len()).any(|w| w == secret.as_bytes()) {
+            leaks.push(p.display().to_string());
+        }
+    }
+    assert!(leaks.is_empty(), "{leaks:?}");
+    assert!(messages.len() >= 3 && messages.iter().all(|m| m.contains("API_TOKEN=[REDACTED]")), "{messages:?}");
+}

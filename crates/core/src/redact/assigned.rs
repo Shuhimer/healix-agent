@@ -9,7 +9,20 @@ use std::cell::Cell;
 use std::ops::Range;
 use std::sync::LazyLock;
 
-pub(super) const SENSITIVE: &str = r"password|passwd|secret|secret[_\-]?key|api[_\-]?key|access[_\-]?key|auth[_\-]?token|access[_\-]?token|private[_\-]?key";
+// A service key is a credential. Generic keys also name sort orders and
+// database fields. Only token and credential words with a clear boundary
+// are added, including the capital letter in a camelCase ending.
+pub(super) const SENSITIVE: &str = r"password|passwd|secret|secret[_\-]?key|api[_\-]?key|access[_\-]?key|auth[_\-]?token|access[_\-]?token|private[_\-]?key|service[_\-]?key|authorization|(?:\b|[_-])(?:token|credentials?)|(?-i:T)oken|(?-i:C)redentials?";
+static SENSITIVE_NAME: LazyLock<Regex> = LazyLock::new(|| re(&format!(r"(?i)(?:{SENSITIVE})\z")));
+
+// JSON historically also protects longer field names such as password_hash.
+// Preserve that additional coverage without treating source identifiers as assignments.
+pub(super) fn sensitive_field(name: &str) -> bool {
+    static EMBEDDED: LazyLock<Regex> =
+        LazyLock::new(|| re("(?i)password|secret|api_key|apikey|authorization|access_token"));
+    SENSITIVE_NAME.is_match(name) || EMBEDDED.is_match(name)
+}
+
 /// Shorter values are left alone, as they are more often something else.
 const SHORTEST: usize = 4;
 /// How far an expression is followed.
