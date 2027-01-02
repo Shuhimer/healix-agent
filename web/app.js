@@ -1578,7 +1578,7 @@ function pane(sid, summary, watch = false) {
       // Go beyond the in-memory budget using a bounded page of finished
       // messages. Never feed historical events into live decision handlers.
       const events = await link.call("event.query", {
-        filter: { session: sid, kinds: ["message.user", "message.assistant", "task.failed", "shell.completed", "tool.completed", "tool.failed"] },
+        filter: { session: sid, kinds: ["message.user", "message.assistant", "task.failed", "task.completed", "shell.completed", "tool.completed", "tool.failed"] },
         before: first.seq, limit: 40,
       });
       if (key !== epoch || reading !== page || !visible) return;
@@ -1759,7 +1759,7 @@ function pane(sid, summary, watch = false) {
       refresh = setTimeout(guarded(reload), 180);
     }
     if (visible && !reading && (e.kind.startsWith("message.") || e.kind.startsWith("tool.")
-        || e.kind === "shell.completed" || e.kind === "task.failed")) {
+        || e.kind === "shell.completed" || e.kind === "task.failed" || (e.kind === "task.completed" && p.empty_answer))) {
       burst++;
       if (!frame) frame = requestAnimationFrame(paintFeed);
     }

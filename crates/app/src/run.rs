@@ -372,6 +372,9 @@ async fn execute(app: &App, conn: &Conn, r: &Run, prompt: &str) -> Result<i32> {
                         // Keep the final answer on stdout when the only notice is a save warning.
                         "task.completed" if !json_out && !r.stream && e.payload["pending_save"] == true => {
                             eprintln!("{}", view::yellow(&app.lang.t("progress.pending_save")));
+                            if e.payload["empty_answer"] == true {
+                                eprintln!("{}", view::yellow(&app.lang.t("browser.noFinalAnswer")));
+                            }
                         }
                         _ if !json_out && !r.stream => if let Some(t) = printer.event(&e) {
                             if !last.is_empty() { eprintln!("{}", std::mem::take(&mut last)); }
@@ -402,6 +405,9 @@ async fn execute(app: &App, conn: &Conn, r: &Run, prompt: &str) -> Result<i32> {
             "limit_kind":end["limit_kind"], "can_resume":end["can_resume"], "attempt":end["attempt"],
             "unfinished_steps": end["unfinished_steps"], "open_approvals": end["open_approvals"],
             "declined": declined, "steps": end["steps"], "input_tokens": end["input_tokens"], "output_tokens": end["output_tokens"]});
+        if end["empty_answer"] == true {
+            summary["empty_answer"] = json!(true);
+        }
         if end["pending_save"] == true {
             summary["pending_save"] = json!(true);
         }

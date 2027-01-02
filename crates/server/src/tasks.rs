@@ -440,7 +440,7 @@ impl Server {
     /// Public form of a task row, with long texts shortened.
     pub(crate) fn task_json(&self, r: &Value) -> Value {
         let mut t = r.clone();
-        limit_fields(&mut t);
+        outcome_fields(&mut t);
         for (k, n) in [("prompt", 2000), ("result", 4000), ("error", 1000)] {
             let (preview, shortened) = text::truncate_middle(r[k].as_str().unwrap_or(""), n);
             t[k] = Value::String(preview);
@@ -522,7 +522,7 @@ impl Server {
         let mut items = Vec::with_capacity(limit);
         for row in rows {
             let mut t = self.known(row);
-            limit_fields(&mut t);
+            outcome_fields(&mut t);
             let live = t["is_live"].as_i64().unwrap_or_default();
             if let Some(o) = t.as_object_mut() {
                 o.remove("is_live");
@@ -1260,7 +1260,17 @@ impl Server {
                     ("interrupted", "the program ended while the task was running".into())
                 }
             }
-            (Ok(o), None) if o.stop == StopKind::Completed => ("completed", String::new()),
+            (Ok(o), None) if o.stop == StopKind::Completed => {
+                // Keep the tool results. A warning is not an assistant message.
+                if o.text.trim().is_empty() {
+                    end.recovery = Some("empty_answer");
+                }
+                ("completed", String::new())
+            }
+            (Ok(o), None) if o.stop == StopKind::EmptyAnswer => {
+                end.recovery = Some("empty_answer");
+                ("failed", Said::new("browser.emptyAnswer").to_string())
+            }
             (Ok(o), None) if o.stop == StopKind::Paused => ("paused", String::new()),
             (_, Some(Stop::Operator(by))) => ("cancelled", format!("cancelled by {by}")),
             (_, Some(Stop::Deadline)) => ("failed", "the deadline passed".into()),
@@ -1635,7 +1645,10 @@ fn resumable(t: &Value) -> bool {
     t["started"] == 1 && t["depth"] == 0 && by_person(t["origin"].as_str().unwrap_or(""))
 }
 
-fn limit_fields(t: &mut Value) {
+fn outcome_fields(t: &mut Value) {
+    if t["recovery"] == "empty_answer" && matches!(t["state"].as_str(), Some("completed" | "failed")) {
+        t["empty_answer"] = json!(true);
+    }
     if let Some(kind) = limited(t) {
         t["limit_kind"] = json!(kind);
         t["can_resume"] = json!(resumable(t));

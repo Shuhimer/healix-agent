@@ -81,6 +81,7 @@ export interface TaskSummary {
     prompt: string;
     result: string;
     result_truncated?: boolean | null;
+    empty_answer?: boolean | null;
     attempt?: number | null;
     error: string;
 }

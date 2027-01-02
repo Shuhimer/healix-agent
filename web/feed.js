@@ -88,8 +88,11 @@ export function timeline({ t, budget, evict = () => {} }) {
       case "shell.completed":
         add({kind:"tool",title:"! "+p.command,text:p.text,done:true,failed:!p.ok}, seq);
         break;
+      case "task.completed":
+        if (p.empty_answer) add({ kind: "notice", text: t("noFinalAnswer") }, seq);
+        break;
       case "task.failed":
-        add({ kind: "failure", text: p.error || t("failed") }, seq);
+        add({ kind: "failure", text: p.empty_answer ? t("emptyAnswer") : p.error || t("failed") }, seq);
         break;
     }
   }
