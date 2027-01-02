@@ -180,6 +180,7 @@ pub trait Ui: Send + Sync {
         _call: &str,
         _tool: &str,
         _summary: &str,
+        _pid: u32,
         _cancel: tokio_util::sync::CancellationToken,
         _handoff: Option<Handoff>,
     ) -> Option<std::sync::Arc<dyn CommandWatch>> {

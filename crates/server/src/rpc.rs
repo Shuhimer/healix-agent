@@ -39,6 +39,7 @@ pub const CAPABILITIES: &[&str] = &[
     "tasks.join",
     "tasks.busy_actions",
     "tasks.limits",
+    "task.stop_command",
     "summary",
     "events.resume",
     "event.batch",
@@ -145,6 +146,7 @@ fn access(method: &str) -> Option<Access> {
         | "session.control"
         | "session.release"
         | "task.submit"
+        | "task.stop_command"
         | "task.cancel"
         | "task.pause"
         | "task.resume"
@@ -1237,6 +1239,14 @@ impl Server {
                 }
                 self.submit_from(t, Some(conn.no))?
             }
+            "task.stop_command" => {
+                // The web bridge fixes this name in its hello. Client names can
+                // restrict access here, never grant it.
+                if !conn.own || conn.name == "web" {
+                    return Err(RpcError::said(code::DENIED, Said::new("e.interrupted_command_unknown")).into());
+                }
+                self.stop_interrupted(s("id"), s("command"), |sid| self.check_control(conn, sid))?
+            }
             "task.cancel" => self.cancel_task(s("id"), &conn.user)?,
             "task.pause" => self.pause_task(s("id"))?,
             "task.resume" => {
@@ -1638,6 +1648,7 @@ impl Server {
                     task: healix_core::new_id("shell"),
                     attempt: healix_core::new_id("cmd"),
                     operator: true,
+                    task_attempt: 0,
                 };
                 let task_id = watch.task.clone();
                 let attempt_id = watch.attempt.clone();
@@ -2076,5 +2087,90 @@ mod lock_order {
         };
         s.shutdown().await;
         assert!(available, "hello needs leases while it holds connections");
+    }
+}
+
+#[cfg(test)]
+mod interrupted {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_lost_read_command_stays_interrupted_and_stop_checks_session_access() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = healix_core::Paths::under(root.path());
+        paths.ensure().unwrap();
+        let db = healix_storage::Db::open(&paths.database()).unwrap();
+        let config = healix_core::Config::parse_toml(
+            "[model]\nprovider='mock'\nname='m'\n[providers.mock]\nkind='mock'\n",
+            &root.path().join("config"),
+        )
+        .unwrap();
+        let rt = healix_agent::Runtime::new(config, paths, db).unwrap();
+        let s = Server::start(rt, crate::Options { mode: Mode::Standalone, safe_mode: false }).await.unwrap();
+        let sid = s
+            .create_session(CreateSession { cwd: root.path().to_string_lossy().into(), ..Default::default() })
+            .unwrap()
+            .id;
+        s.rt.db
+            .exec(
+                "INSERT INTO agent_tasks(id,session_id,prompt,title,state,attempt,started,created_at,updated_at)
+            VALUES('task',?1,'read','read','running',2,1,?2,?2)",
+                params![sid, now()],
+            )
+            .unwrap();
+        // Even an absent PID proves nothing on a different installation.
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        assert!(child.wait().unwrap().success());
+        for (id, attempt, end) in
+            [("older", 1, ""), ("finished", 2, "command.finished"), ("job", 2, "command.moved"), ("lost", 2, "")]
+        {
+            let started = json!({"attempt_id":id, "task_attempt":attempt, "task_id":"task", "session_id":sid, "pid":pid,
+                "summary":"echo DB_PASSWORD=fake-credential-000"});
+            s.hub.emit(&sid, Some("task"), "command.started", started);
+            if !end.is_empty() {
+                s.hub.emit(&sid, Some("task"), end, json!({"attempt_id":id}));
+            }
+        }
+        s.recover(None).unwrap();
+        let t = s.task("task").unwrap();
+        assert_eq!(t["state"], "interrupted");
+        assert_eq!(t["recovery"], "requires_verification");
+        let commands = t["interrupted_commands"].as_array().unwrap();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0]["id"], "lost");
+        assert_eq!(commands[0]["state"], "unknown");
+        assert!(!commands[0].to_string().contains("fake-credential"));
+        let connect = |name: &str, role: Role, own: bool| {
+            let req = json!({"method":"hello","params":{"protocol":1,"role":role,"client":{"name":name}}});
+            let (mut conn, _) = s.greet(&req, &Peer::default(), Some(Role::Operator), mpsc::channel(1).0).unwrap();
+            conn.own = own;
+            Arc::new(conn)
+        };
+        let request = |conn: Arc<Conn>| {
+            let s = s.clone();
+            async move {
+                let p = json!({"request_id":healix_core::new_id("req"),"id":"task","command":"lost"});
+                s.handle(&conn, "task.stop_command", &p, Instant::now() + Duration::from_secs(5))
+                    .await
+                    .unwrap_err()
+                    .code
+            }
+        };
+        assert_eq!(request(connect("cli", Role::Observer, true)).await, code::DENIED);
+        assert_eq!(request(connect("web", Role::Operator, true)).await, code::DENIED);
+        assert_eq!(request(connect("cli", Role::Operator, false)).await, code::DENIED);
+        let viewer = connect("viewer", Role::Operator, true);
+        lock(&s.conns).get_mut(&viewer.no).unwrap().attached.insert(sid.clone(), AttachMode::ReadOnly);
+        assert_eq!(request(viewer).await, code::DENIED);
+        let owner = connect("owner", Role::Operator, true);
+        s.take_control(&owner, &sid, false).unwrap();
+        assert_eq!(request(connect("other", Role::Operator, true)).await, code::CONTROLLED);
+        assert_eq!(request(owner).await, code::FAILED);
+        s.shutdown().await;
     }
 }

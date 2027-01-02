@@ -1762,6 +1762,10 @@ async fn task(link: &Arc<Link>, cmd: TaskCmd, out: &Out<'_>) -> Result<i32> {
             let v = link.act("task.cancel", json!({"id": id})).await?;
             out.done(&v, "cancelling");
         }
+        TaskCmd::StopCommand { id, command } => {
+            let v = link.act("task.stop_command", json!({"id":id,"command":command})).await?;
+            out.put(&v, |_| out.lang.t("ops.interrupted_stop_requested"));
+        }
         TaskCmd::Retry { id } => {
             let v = link.act("task.retry", json!({"id": id})).await?;
             out.put(&v, |v| out.lang.tf("ops.resubmitted", &[("id", &view::short(&v["id"]))]));

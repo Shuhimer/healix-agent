@@ -71,6 +71,7 @@ pub(super) struct HubUi {
     server: std::sync::Weak<Server>,
     session: String,
     task: String,
+    task_attempt: i64,
     text: Arc<Mutex<Preview>>,
     output: Mutex<HashMap<String, usize>>,
     attempts: Mutex<HashMap<String, Option<String>>>,
@@ -80,11 +81,12 @@ pub(super) struct HubUi {
 }
 
 impl HubUi {
-    pub(super) fn new(s: &Server, session: &str, task: &str) -> Self {
+    pub(super) fn new(s: &Server, session: &str, task: &str, task_attempt: i64) -> Self {
         Self {
             server: s.me.clone(),
             session: session.into(),
             task: task.into(),
+            task_attempt,
             text: Default::default(),
             output: Default::default(),
             attempts: Default::default(),
@@ -165,6 +167,7 @@ impl Ui for HubUi {
         call: &str,
         tool: &str,
         summary: &str,
+        pid: u32,
         cancel: tokio_util::sync::CancellationToken,
         handoff: Option<healix_agent::ui::Handoff>,
     ) -> Option<std::sync::Arc<dyn healix_agent::ui::CommandWatch>> {
@@ -177,8 +180,9 @@ impl Ui for HubUi {
             session: self.session.clone(),
             task: self.task.clone(),
             operator: false,
+            task_attempt: self.task_attempt,
         }
-        .command(call, tool, summary, cancel, handoff)
+        .command(call, tool, summary, pid, cancel, handoff)
     }
     fn somebody(&self) -> bool {
         self.server.upgrade().is_some_and(|s| s.can_be_typed_in(&self.session))

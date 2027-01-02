@@ -67,6 +67,9 @@
     ],
     "status": "verified",
     "tests": [
+      "crates/app/tests/operations.rs::foreground_command_survives_killed_daemon",
+      "crates/app/tests/operations.rs::foreground_command_survives_killed_standalone",
+      "crates/server/src/rpc.rs::a_lost_read_command_stays_interrupted_and_stop_checks_session_access",
       "crates/server/tests/tasks.rs::after_a_crash_reads_resume_and_changes_wait_for_a_person",
       "crates/server/tests/tasks.rs::lost_tool_results_survive_a_second_crash_during_repair",
       "crates/ops/tests/engine.rs::schedules_do_not_retry_interrupted_or_cancelled_tasks",
@@ -78,6 +81,9 @@
       "cargo xtask test-service"
     ],
     "files": [
+      "crates/server/src/tasks/foreground.rs",
+      "crates/platform/src/host.rs",
+      "docs/adr/0111-interrupted-commands.md",
       "crates/app/src/daemon.rs",
       "crates/platform/src/service.rs"
     ],
@@ -85,6 +91,7 @@
       "systemd's watchdog and the memory limits have no end-to-end test"
     ],
     "evidence": [
+      "Linux x86_64, Rust 1.97.0: SIGKILL of a daemon and standalone runner during a real command with a mock model left a live child but no PID in task show before the fix. Both tests now verify masking, identity checks, explicit stop and no replay. The standalone test advances the dead owner's lease. Windows Job Object behavior requires native Windows CI.",
       "Linux x86_64, Rust 1.97.0: simulated lost tool replies across daemon restarts and interrupted or cancelled scheduled prompts against a local fake host.",
       "GitHub Actions run 51106132599 (2026-12-22): Linux x86_64 and Windows Server 2025"
     ]
