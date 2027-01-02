@@ -588,7 +588,10 @@ export function layout(root, t, callbacks) {
     if (typeof n === "string") {
       const entry = entryFor(n);
       if (!entry) return;
-      box(entry.panel, x, y, w, h);
+      // Focus can hide the mobile tab strip before ResizeObserver runs.
+      // A sole pane should follow its container in the same layout pass.
+      if (path === "root") Object.assign(entry.panel.style, { left: "0", top: "0", width: "100%", height: "100%" });
+      else box(entry.panel, x, y, w, h);
       const initial = clamp(Math.round(w * 0.34), 332, 460);
       const max = Math.max(280, w - 360);
       const width = clamp(rail || initial, 280, max);
