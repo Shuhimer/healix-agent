@@ -7,6 +7,11 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Manage browser sessions, recover unsent text after signing back into a
+  restarted daemon, and recall the last prompt with Up. File approvals
+  keep actions visible while reviewing changes. The browser also remembers
+  appearance on refresh, recognizes plain HTTPS links and accepts early login input.
+
 - Drag browser tabs to arrange up to four sessions and resize each split, the sidebar and the activity rail independently.
 
 - Inspect a foreground command left by a killed daemon or standalone run

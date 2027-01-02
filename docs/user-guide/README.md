@@ -1006,7 +1006,26 @@ When the connection drops, leave the page open. It retries with a delay
 of up to 30 seconds. Choose **Reconnect now** to try sooner. A sleeping
 browser may pause timers. Returning to the page or regaining a network
 connection can wake a retry. Unsent text and images stay in this page's
-memory. Confirming sign-out or losing the login discards them.
+memory. If the daemon restarts, keep this page open and sign in again
+with a fresh code. On the same server with the same role, tabs, layout
+and unsent text return in viewing mode. Images and pending decisions
+are not carried across sign-in. Explicit sign-out, a different server
+or reloading the login page discards this in-memory recovery.
+
+Choose **Manage session** beside a session to rename, archive or delete it.
+Review the name and ID before confirming deletion. Resolve drafts and
+unpin first. The daemon checks whether each operation is allowed. A blank
+name at creation uses the generated name. Correct errors in the same dialog.
+
+Middle-click an unpinned tab to close it. Focus moves right, then left if
+there is no next tab. In an empty editor, Up recalls the last acknowledged
+prompt from that pane. Language and theme survive a refresh of this page.
+Plain HTTPS links use the same checks as formatted links. Short JavaScript,
+TypeScript, Rust and JSON blocks have lightweight syntax highlighting.
+
+In a file approval, scroll the proposed changes above the fixed actions.
+Expand the arguments to check the raw request. A message explains any
+remaining wait, host confirmation or need to use the terminal.
 
 Choose the host at the bottom of the sidebar for **System status**. Review
 disk space, pending results and their age. Use **View sessions needing

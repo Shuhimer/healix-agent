@@ -689,3 +689,20 @@
     .layout-panel .activity-panel:not([open]) > summary { padding-block: 2px; }
   }
 }
+
+.entry .manage {
+  flex: none;
+  min-width: 32px;
+  padding: 5px;
+  border: none;
+  color: var(--sub);
+}
+#nameHint, #protectSession, #sessionTarget, #manageError, #createError {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+#manageError, #createError, #deleteSession { color: var(--red); }
+#manageError:empty, #createError:empty { display: none; }
+@media (max-width: 760px) {
+  .entry .manage { min-width: 44px; min-height: 44px; }
+}

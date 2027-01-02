@@ -432,6 +432,11 @@ export function layout(root, t, callbacks) {
     panel.addEventListener("pointerdown", focus, true);
     panel.addEventListener("focusin", focus);
     tab.onclick = focus;
+    group.onauxclick = e => {
+      if (e.button !== 1) return;
+      e.preventDefault();
+      if (!pins.has(entry.id)) callbacks.close(entry.id);
+    };
     tab.onkeydown = (e) => {
       if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
         e.preventDefault();
