@@ -528,6 +528,206 @@ async function exerciseSplit(browser, url) {
   console.log("Pointer, keyboard, touch, independent dividers, live tasks and split restoration passed.");
 }
 
+// Each login owns a fresh browser context. Never put a code into a URL.
+async function exerciseSessions(browser, url) {
+  const context = await browser.newContext({viewport:{width:1280,height:830}, locale:"en-US"});
+  const page = await context.newPage();
+  page.setDefaultTimeout(15000);
+  const failures = [], writes = [];
+  page.on("pageerror", e => failures.push(e.message));
+  page.on("websocket", ws => ws.on("framesent", ({payload}) => {
+    const {method, params} = JSON.parse(payload);
+    if (["session.update","session.archive","session.delete"].includes(method)) writes.push([method, params]);
+  }));
+  const other = run("session", "create", "archive-this-session", "-C", cwd);
+  await page.goto(url);
+  await page.waitForFunction(() => document.querySelector("#login h1").textContent);
+  await page.locator("#code").fill(run("web","login").code);
+  await page.locator("#code").press("Enter");
+  const row = id => page.locator('.entry[data-id="' + id + '"]');
+  const open = id => row(id).locator(".manage").click();
+  const manage = page.locator("#manageSession");
+  await page.locator("#new").click();
+  const invalid = join(cwd, "not-a-directory");
+  await page.locator("#sessionName").fill("keep-this-name");
+  await page.locator("#cwd").fill(invalid);
+  await page.locator("#create .primary").click();
+  await page.waitForFunction(() => !document.querySelector("#create .primary").disabled);
+  assert.ok(await page.locator("#dialog").isVisible(), "Rejected create must keep the dialog open");
+  assert.ok(await page.locator("#createError").innerText());
+  assert.equal(await page.locator("#sessionName").inputValue(), "keep-this-name");
+  assert.equal(await page.locator("#cwd").inputValue(), invalid);
+  await page.locator("#sessionName").fill("");
+  await page.locator("#cwd").fill(cwd);
+  await page.locator("#create .primary").click();
+  await page.locator("#prompt:enabled").waitFor();
+  const id = await page.locator("main:has(#prompt)").getAttribute("data-session");
+  const get = session => run("session", "show", session);
+  assert.equal((await get(id)).name, id.slice(-8));
+  await open(id);
+  await page.locator("#renameTo").fill(other.name);
+  await page.locator("#renameSession").click();
+  await page.locator("#manageError").filter({hasText:/\S/}).waitFor();
+  assert.equal((await get(id)).name, id.slice(-8));
+  await page.locator("#renameTo").fill("renamed-review");
+  await page.locator("#renameSession").click();
+  await manage.waitFor({state:"hidden"});
+  await row(id).getByText("renamed-review", {exact:true}).waitFor();
+  await page.locator("#title").filter({hasText:"renamed-review"}).waitFor();
+  assert.equal((await get(id)).name, "renamed-review");
+  await page.locator("#prompt").fill("keep my draft");
+  await open(id);
+  assert.ok(await page.locator("#deleteSession").isDisabled());
+  assert.ok(await page.locator("#archiveSession").isDisabled());
+  assert.ok(await page.locator("#protectSession").innerText());
+  await page.keyboard.press("Escape");
+  assert.equal(await page.locator("#prompt").inputValue(), "keep my draft");
+  await page.locator("#prompt").fill("");
+  await page.locator('[data-layout="pin"]').click();
+  await open(id);
+  assert.ok(await page.locator("#deleteSession").isDisabled());
+  await page.keyboard.press("Escape");
+  await page.locator('[data-layout="pin"]').click();
+  await open(id);
+  const confirmDelete = async accept => {
+    const dialog = page.waitForEvent("dialog");
+    const click = page.locator("#deleteSession").click();
+    const question = await dialog;
+    assert.ok(question.message().includes("renamed-review") && question.message().includes(id));
+    if (accept) await question.accept();
+    else await question.dismiss();
+    await click;
+  };
+  await confirmDelete(false);
+  assert.ok(!writes.some(([method]) => method === "session.delete"));
+  assert.equal((await get(id)).name, "renamed-review");
+  await confirmDelete(true);
+  await manage.waitFor({state:"hidden"});
+  await row(id).waitFor({state:"detached"});
+  assert.equal(writes.filter(([method]) => method === "session.delete").length, 1);
+  assert.equal(writes.at(-1)[1].confirm, id);
+  assert.ok(!run("session","list").some(s => s.id === id));
+  await row(other.id).locator(".watch").click();
+  await page.locator("#take").waitFor();
+  assert.ok(await row(other.id).locator(".manage").isDisabled());
+  page.once("dialog", question => question.accept());
+  await page.locator("#take").click();
+  await page.locator("#prompt:enabled").waitFor();
+  await open(other.id);
+  await page.locator("#archiveSession").click();
+  await manage.waitFor({state:"hidden"});
+  await row(other.id).waitFor({state:"detached"});
+  assert.equal((await get(other.id)).state, "archived");
+  assert.deepEqual(failures, []);
+  await context.close();
+  console.log("Create retry, generated name, rename, archive, delete and observer safeguards passed.");
+}
+
+async function exerciseReturn(browser, url, restart) {
+  const ids = [];
+  for (const name of ["receipt-first","receipt-next","receipt-end"]) {
+    ids.push(run("session", "create", name, "-C", cwd).id);
+  }
+  async function visit(early = false) {
+    const context = await browser.newContext({viewport:{width:1430,height:860},locale:"en-US"});
+    const page = await context.newPage();
+    page.setDefaultTimeout(15000);
+    let release;
+    if (early) {
+      const pending = new Promise(resolve => {release=resolve;});
+      await page.route("**/words.json", async route => { await pending; await route.continue(); });
+    }
+    await page.goto(url,{waitUntil:"domcontentloaded"});
+    if (!early) await page.waitForFunction(() => document.querySelector("#login h1").textContent);
+    await page.locator("#code").fill(run("web","login").code);
+    await page.locator("#code").press("Enter");
+    release?.();
+    await page.locator("#new").waitFor();
+    return page;
+  }
+  async function open(page,id) {
+    await page.locator('.entry[data-id="'+id+'"] .session').click();
+    await page.locator('main[data-session="'+id+'"] #prompt:enabled').waitFor();
+  }
+  async function preferences(){
+    const page = await visit();
+    await page.locator("#language").click();
+    await page.locator("#theme").click();
+    const selected = () => page.evaluate(() => [document.documentElement.lang,document.documentElement.dataset.theme]);
+    const expected = await selected();
+    await page.reload();
+    await page.locator("#new").waitFor();
+    assert.deepEqual(await selected(),expected);
+    await page.context().close();
+  }
+  async function neighbor(){
+    const page = await visit();
+    for(const id of ids) await open(page,id);
+    const tabs = page.locator(".layout-tab");
+    await tabs.nth(1).locator('[role="tab"]').click();
+    await tabs.nth(1).locator('[data-layout="close"]').click();
+    await page.locator('main[data-session="'+ids[2]+'"] #prompt').waitFor();
+    await page.locator('[data-layout="pin"]').click();
+    await tabs.nth(1).locator('[role="tab"]').click({button:"middle"});
+    assert.equal(await tabs.count(),2);
+    await page.locator('[data-layout="pin"]').click();
+    await page.locator("#prompt").fill("Unsaved");
+    page.once("dialog",d=>d.dismiss());
+    await tabs.nth(1).locator('[role="tab"]').click({button:"middle"});
+    assert.equal(await tabs.count(),2);
+    page.once("dialog",d=>d.accept());
+    await tabs.nth(1).locator('[role="tab"]').click({button:"middle"});
+    await page.locator('main[data-session="'+ids[0]+'"] #prompt').waitFor();
+    assert.equal(await tabs.count(),1);
+    await page.context().close();
+  }
+  async function earlyLogin(){
+    const page = await visit(true);
+    await page.context().close();
+  }
+  async function restartLogin(){
+    const page = await visit();
+    const drafts = ["Unsent tab A", "Unsent tab B"];
+    for (const [i,id] of ids.slice(0,2).entries()) {
+      await open(page,id);
+      await page.locator("#prompt").fill(drafts[i]);
+    }
+    await page.locator('[data-layout="right"]').click();
+    const boundary = page.locator(".layout-divider");
+    await boundary.press("ArrowRight");
+    const size = await boundary.getAttribute("aria-valuenow");
+    const sent = [];
+    page.on("websocket",socket=>socket.on("framesent",({payload})=>sent.push(JSON.parse(payload).method)));
+    await restart();
+    await page.locator("#login").waitFor();
+    assert.equal(await page.locator(".layout-tab:visible").count(),0);
+    await page.locator("#code").fill(run("web","login").code);
+    await page.locator("#code").press("Enter");
+    await page.locator("#new").waitFor();
+    await boundary.waitFor();
+    assert.equal(await boundary.getAttribute("aria-valuenow"),size);
+    for(const [i,id] of ids.slice(0,2).entries()) {
+      const editor = page.locator('main[data-session="'+id+'"] textarea');
+      assert.equal(await editor.inputValue(),drafts[i]);
+      assert.ok(await editor.isDisabled());
+    }
+    assert.ok(!sent.includes("task.submit") && !sent.includes("approval.resolve"));
+    assert.doesNotMatch(await page.evaluate(()=>JSON.stringify([localStorage,sessionStorage,history.state])),/Unsent/);
+    await page.locator("#logout").click();
+    await page.locator("#discardLogout").click();
+    await page.locator("#login").waitFor();
+    await page.locator("#code").fill(run("web","login").code);
+    await page.locator("#code").press("Enter");
+    await page.locator("#new").waitFor();
+    assert.equal(await page.locator(".layout-tab:visible").count(),0);
+    await page.context().close();
+  }
+  for (const check of [preferences,neighbor,earlyLogin,restartLogin]) {
+    await check();
+    console.log(check.name + " passed");
+  }
+}
+
 async function exercise() {
   let browser, daemon, terminal, follow, db;
   setup();
@@ -1091,6 +1291,57 @@ async function exercise() {
     assert.equal(await page.evaluate(() => window.submits), initial + 3);
     await show(answer);
     await state(active.id, prompt);
+    // A confirmed delivery can be recalled even after receipt recovery.
+    await promptBox.dispatchEvent("compositionstart");
+    await promptBox.press("ArrowUp");
+    assert.equal(await promptBox.inputValue(), "");
+    await promptBox.dispatchEvent("compositionend");
+    await promptBox.fill("한글");
+    await promptBox.press("ArrowUp");
+    assert.equal(await promptBox.inputValue(), "한글");
+    await promptBox.fill("");
+    await promptBox.press("ArrowUp");
+    const recalled = await promptBox.inputValue();
+    await promptBox.fill("");
+    const rendered = await page.evaluate(async () => {
+      const { markdown } = await import("/markdown.js");
+      const node = document.createElement("div");
+      node.className = "message";
+      document.querySelector("#feed").append(node);
+      markdown(node, "https://example.org/");
+      const simple = node.querySelector("a")?.href;
+      node.replaceChildren();
+      const raw = "https://example.org/a_b?q=hello&lang=ko";
+      markdown(node, raw + ".");
+      const a = node.querySelector("a");
+      const result = {simple, href:a?.href, label:a?.textContent, rel:a?.rel, text:node.textContent};
+      if (a) {
+        const range = document.createRange();
+        const period = a.nextSibling;
+        for (let width = 88; width < 200; width++) {
+          node.style.width = width + "px";
+          range.selectNodeContents(a);
+          const last = Array.from(range.getClientRects()).at(-1);
+          range.selectNodeContents(period);
+          if (range.getBoundingClientRect().top > last.top + 2) result.orphan = width;
+        }
+      }
+      node.replaceChildren();
+      markdown(node, "\n\n`https://example.org/code` https://user:pass@example.org https://bad\\host javascript:alert(1)\n\n```js\nconst value = '<script>';\n```");
+      result.unsafe = node.querySelectorAll("a,img,script").length;
+      result.code = node.querySelector("pre code").textContent;
+      result.highlight = !!node.querySelector("pre code span");
+      node.remove();
+      return result;
+    });
+    assert.deepEqual([recalled, rendered.href, rendered.label, rendered.text, rendered.unsafe, rendered.highlight],
+      [prompt, "https://example.org/a_b?q=hello&lang=ko", "https://example.org/a_b?q=hello&lang=ko",
+        "https://example.org/a_b?q=hello&lang=ko.", 0, true]);
+    assert.equal(rendered.simple, "https://example.org/");
+    assert.ok(rendered.rel.includes("noreferrer"));
+    assert.equal(rendered.orphan, undefined);
+    assert.equal(rendered.code, "const value = '<script>';");
+
     await until(() => screen.includes(answer), "web reply in the terminal");
     assert.ok(await page.evaluate(() => window.streamed > 0));
     const next = "What would be your first change?";
@@ -1424,6 +1675,43 @@ async function exercise() {
 
     await send("too long");
     await deny.waitFor();
+    // Reserve room for a real status strip even on a healthy CI machine.
+    await page.evaluate(() => { window.storageSample = {pressure:"conserve"}; });
+    await page.locator("#health").click();
+    await page.locator("#refreshHealth").click();
+    await page.locator("#connection").waitFor();
+    await page.keyboard.press("Escape");
+    // Scroll the proposal independently of the decision controls.
+    const pinnedDecision = async () => {
+      for (const action of [deny, approve]) {
+        assert.ok(await action.evaluate(button => {
+          const rect = button.getBoundingClientRect();
+          const card = button.closest('[data-part="decision"]').getBoundingClientRect();
+          return rect.top >= card.top && rect.bottom <= Math.min(card.bottom, innerHeight)
+            && button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+        }), "A long proposal hid a decision button");
+      }
+    };
+    for (const [width, height] of [[1340, 860], [360, 400]]) {
+      await page.setViewportSize({ width, height });
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      await pinnedDecision();
+      const proposal = decision.locator(".proposal");
+      const raw = proposal.locator("details");
+      assert.equal(await raw.evaluate(d => d.open), false);
+      assert.ok(await proposal.evaluate(p => !!(p.querySelector("pre").compareDocumentPosition(
+        p.querySelector("details")) & Node.DOCUMENT_POSITION_FOLLOWING)));
+      assert.match(await decision.getByRole("status").innerText(), /Decide in the terminal/);
+      await raw.locator("summary").click();
+      assert.match(await raw.innerText(), /long\.txt/);
+      await proposal.evaluate(p => { p.scrollTop = p.scrollHeight; });
+      await pinnedDecision();
+      assert.ok(await approve.isDisabled());
+      await raw.locator("summary").click();
+      await proposal.evaluate(p => { p.scrollTop = 0; });
+    }
+    await page.setViewportSize({ width: 1340, height: 860 });
+
     assert.match(await decision.locator(".cut").textContent(), /^1,00\d more lines/);
     await decision.getByText("Decide in the terminal", { exact: false }).waitFor();
     await page.evaluate(() => window.typeHost());
@@ -1431,6 +1719,7 @@ async function exercise() {
     assert.ok(await approve.isDisabled(), "A request that is not shown in full could be approved");
     await deny.click();
     await state(active.id, "too long");
+    await page.evaluate(() => { window.storageSample = null; });
     assert.equal(fs.existsSync(join(cwd, "long.txt")), false);
     console.log("A double click, drawing again, characters that nobody sees, gaps and a long diff passed.");
 
@@ -1749,6 +2038,7 @@ async function exercise() {
     const closing = originalPanes.find(p => p.id === closingId);
     await pinnedClose.click();
     await until(async () => await visiblePanes.count() === 3, "keep three sessions on closing one");
+    assert.match(await page.locator(".layout-current .layout-title").innerText(), /slot-4/);
     // In a grid of two independent columns, the sibling occupies the
     // entire vacated column. Neither of the two opposite panes should move.
     const survivors = await positionsOfPanes();
@@ -1908,6 +2198,20 @@ async function exercise() {
     assert.equal(await page.evaluate(() => window.subscriptions), subscriptions);
     assert.deepEqual(unexpected, []);
     console.log("A changed server identity stopped reconnect before resubscription.");
+    await exerciseSessions(browser, url);
+    await exerciseReturn(browser, url, async () => {
+      const file = join(home, "config", "settings.json");
+      const config = JSON.parse(fs.readFileSync(file));
+      config.healix.web.port = Number(new URL(url).port);
+      fs.writeFileSync(file,JSON.stringify(config));
+      const closed = once(daemon,"close");
+      daemon.kill();
+      await closed;
+      daemon = spawn(executable, ["daemon", "run"], {...options,stdio:"ignore"});
+      await until(() => {
+        try { return run("web","status").state === "on"; } catch { return false; }
+      }, "restarted web listener");
+    });
   } finally {
     db?.close();
     follow?.kill();

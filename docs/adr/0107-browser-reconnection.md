@@ -12,7 +12,13 @@ Only an explicit authentication refusal, sign-out or incompatible server
 ends recovery. The gateway still authenticates every new socket. Check the
 protocol and server identity before attaching. Keep the tab drafts and images
 in memory during transport failures. Signing out with unsent work asks first.
-An expired login clears the workspace without waiting for a confirmation.
+An expired login clears the visible workspace and credentials. Embedded
+web tickets end on daemon restart too. Keep only a volatile snapshot of
+tab IDs, layout and draft text until another authenticated hello on this
+page. Require matching server identity and role. Rebuild as viewers,
+discarding prior leases, attachment data and decisions. Explicit logout,
+a different identity or a page reload destroys the snapshot. History state
+holds only display language and theme.
 
 Reattach the focused and visible sessions first, using at most two restore
 workers. Recheck control and pending requests from the owner. The transport

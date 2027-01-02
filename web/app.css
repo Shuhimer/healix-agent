@@ -128,7 +128,15 @@ form input:focus,
   outline: 2px solid var(--green);
   outline-offset: 2px;
 }
+#auth:not([open]) { display: none; }
 #auth {
+  position: static;
+  margin: 0;
+  width: 100%;
+  max-height: none;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
   display: grid;
   height: 100%;
   place-items: center;
@@ -527,6 +535,51 @@ pre {
 }
 [data-part="decision"] pre {
   max-height: none;
+}
+[data-part="decision"]:has(.proposal) {
+  display: flex;
+  flex-direction: column;
+  padding: 8px;
+  overflow: hidden;
+}
+[data-part="decision"] .proposal {
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 5px;
+}
+.proposal details code {
+  display: block;
+  padding: 10px;
+  background: var(--code);
+}
+[data-part="decision"] .approval-hint {
+  color: var(--sub);
+  font-size: 13px;
+  line-height: 1.3;
+  flex: none;
+}
+.approval-hint:not(:empty) {
+  padding: 6px 0 0;
+}
+.approval-hint + .actions {
+  flex: none;
+  margin-top: 6px;
+  gap: 5px;
+}
+@container (max-height: 520px) {
+  .layout-panel [data-part="decision"]:has(.proposal) {
+    max-height: calc(100cqh - 78px);
+  }
+}
+@container (max-width: 600px) {
+  .approval-hint + .actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .approval-hint + .actions button {
+    padding: 3px;
+    font-size: 13px;
+  }
 }
 #diff {
   overflow-wrap: anywhere;
@@ -949,5 +1002,30 @@ body {
   }
   #connection:not([hidden]) ~ #workspace:has([data-part="prompt"]:focus) .layout-panes {
     grid-row: 2;
+  }
+}
+
+.markdown .md-url { overflow-wrap: normal; }
+.markdown .md-url a span { overflow-wrap: anywhere; }
+.markdown .md-comment { color: var(--sub); }
+.markdown .md-string { color: var(--green); }
+.markdown .md-keyword { color: var(--red); font-weight: 600; }
+
+/* A status strip, latest-message shortcut and open activity pane can
+   otherwise push the action row beyond a short viewport. */
+@container (max-height: 520px) {
+  .layout-panel main:has([data-part="decision"]:not([hidden]) .proposal) [data-part="latest"],
+  .layout-panel main:has([data-part="decision"]:not([hidden]) .proposal) .activity-panel {
+    display: none;
+  }
+  .layout-panel main:has([data-part="decision"]:not([hidden]) .proposal) [data-part="bottom"] {
+    display: flex;
+    flex-direction: column;
+    flex: 0 1 auto;
+    min-height: 0;
+  }
+  .layout-panel [data-part="decision"]:has(.proposal) {
+    margin-bottom: 0;
+    min-height: 0;
   }
 }

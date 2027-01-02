@@ -18,10 +18,10 @@
       <button id="reconnect" data-t="reconnect"></button>
       <button id="storageDetails" data-t="health" aria-haspopup="dialog" hidden></button>
     </div>
-    <div id="auth">
-      <form id="login">
+    <dialog id="auth" open aria-labelledby="signTitle">
+      <form id="login" method="dialog">
         <img src="/mark.svg" alt="" width="48" height="48" />
-        <h1 data-t="sign"></h1>
+        <h1 id="signTitle" data-t="sign"></h1>
         <p data-t="codeHint"></p>
         <label for="code" data-t="code"></label>
         <input
@@ -32,10 +32,10 @@
           autocapitalize="off"
           spellcheck="false"
         />
-        <button class="primary" data-t="enter"></button>
+        <button class="primary" value="login" data-t="enter"></button>
         <p id="error" role="alert"></p>
       </form>
-    </div>
+    </dialog>
     <div id="workspace" hidden>
       <aside id="sidebar">
         <div class="brand">
@@ -212,12 +212,30 @@
       <form id="create">
         <h2 data-t="new"></h2>
         <label for="sessionName" data-t="name"></label
-        ><input id="sessionName" required maxlength="80" autocomplete="off" />
+        ><input id="sessionName" maxlength="64" aria-describedby="nameHint" autocomplete="off" />
+        <small id="nameHint" data-t="nameHint"></small>
         <label for="cwd" data-t="cwd"></label
         ><input id="cwd" autocapitalize="off" spellcheck="false" autocomplete="off" />
+        <p role="alert" id="createError"></p>
         <div class="actions">
           <button type="button" data-t="cancel" data-dismiss></button
           ><button class="primary" data-t="create"></button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="manageSession" aria-labelledby="manageTitle" aria-describedby="sessionTarget">
+      <form id="manageForm">
+        <h2 id="manageTitle" data-t="manageSession"></h2>
+        <p id="sessionTarget"></p>
+        <label for="renameTo" data-t="name"></label>
+        <input id="renameTo" maxlength="64" autocomplete="off" required />
+        <small id="protectSession" data-t="protectSession"></small>
+        <p role="alert" id="manageError"></p>
+        <div class="actions">
+          <button type="button" data-t="cancel" data-dismiss></button>
+          <button class="primary" id="renameSession" data-t="renameSession"></button>
+          <button id="archiveSession" formnovalidate data-t="archiveSession"></button>
+          <button id="deleteSession" formnovalidate data-t="deleteSession"></button>
         </div>
       </form>
     </dialog>

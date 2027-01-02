@@ -1,6 +1,6 @@
 // A bounded Markdown subset for chat. Never interpret supplied tags, attributes
 // or images. When a budget is exhausted the original text remains readable.
-const token = /(`[^`\n]+`|!?\[[^\]\n]{1,512}\]\([^()\s]{1,2048}\)|\*\*[^*\n]+\*\*|~~[^~\n]+~~|\b__[^_\n]+__\b|\*[^*\n]+\*|\b_[^_\n]+_\b|\\[\\`*_[\]~])/g;
+const token = /(`[^`\n]+`|!?\[[^\]\n]{1,512}\]\([^()\s]{1,2048}\)|\*\*[^*\n]+\*\*|~~[^~\n]+~~|\b__[^_\n]+__\b|\*[^*\n]+\*|\b_[^_\n]+_\b|\\[\\`*_[\]~]|(?<![^\s(])https:\/\/[^\s<>"'`]{1,2048}(?![^\s<>"'`]))/gi;
 const fence = /^ {0,3}(`{3,}|~{3,})\s*([^\s`~]*)/;
 const bullet = /^( *)([-+*]|\d{1,9}[.)])\s+(.+)/;
 const cells = line => line.trim().replace(/^\||\|$/g, "").split(/(?<!\\)\|/).map(s => s.trim().replaceAll("\\|","|"));
@@ -18,7 +18,7 @@ export function markdown(root, source, decorate) {
   root.classList.add("markdown");
   // A single ordinary line has no block or inline syntax to tokenize.
   if (text.length > 131072 || (text.trim() && !/[\n\r#>`~*_\[\\]/.test(text)
-      && !/^ *(?:[-+]|\d{1,9}[.)])(?:\s|--)/.test(text))) {
+      && !/https:\/\//i.test(text) && !/^ *(?:[-+]|\d{1,9}[.)])(?:\s|--)/.test(text))) {
     root.textContent = text;
     return;
   }
@@ -31,6 +31,46 @@ export function markdown(root, source, decorate) {
     parent.append(child);
     return child;
   }
+  function link(parent, label, url) {
+    const a = add(parent, "a", label || url.href);
+    a.href = url.href;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer nofollow";
+    a.title = url.href;
+    return a;
+  }
+  function bare(parent, s) {
+    let raw = s.replace(/[.,?!;:…。，？！]+$/, "");
+    if (raw.endsWith(")") && raw.split(")").length > raw.split("(").length) raw = raw.slice(0,-1);
+    const url = destination(raw);
+    if (!url) return parent.append(s);
+    if (raw.length === s.length) return link(parent, raw, url);
+    const wrap = add(parent, "span");
+    wrap.className = "md-url";
+    const a = link(wrap, raw, url);
+    // Leave a few characters with the punctuation in normal line breaking.
+    const chars = Array.from(raw);
+    a.replaceChildren();
+    add(a, "span", chars.slice(0,-4).join(""));
+    a.append(chars.slice(-4).join(""));
+    wrap.append(s.slice(raw.length));
+  }
+  function highlight(node, language, body) {
+    if (body.length > 8192 || !/^(?:js|jsx|javascript|ts|tsx|typescript|rust|rs|json)$/i.test(language)) {
+      node.textContent = body;
+      return;
+    }
+    // Only style common single-line tokens. Keep code as literal text for copying.
+    const lex = /\/\/[^\n]*|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|\b(?:const|let|var|fn|pub|mut|async|await|function|return|if|else|for|while|true|false|null|import|export|use|struct|enum|match)\b/g;
+    let start = 0;
+    for (const {0: word, index} of body.matchAll(lex)) {
+      node.append(body.slice(start, index));
+      add(node, "span", word).className = word.startsWith("/") ? "md-comment"
+        : /^["']/.test(word) ? "md-string" : "md-keyword";
+      start = index + word.length;
+    }
+    node.append(body.slice(start));
+  }
   function inline(parent, value, depth = 0) {
     if (depth > 2 || value.length > 8192) return parent.append(value);
     let start = 0;
@@ -41,15 +81,12 @@ export function markdown(root, source, decorate) {
       if (s[0] === "\\") parent.append(s.slice(1));
       else if (s[0] === "`") add(parent, "code", s.slice(1,-1));
       else if (s[0] === "!") parent.append(s);
+      else if (/^https:/i.test(s)) bare(parent, s);
       else if (s[0] === "[") {
         const cut = s.indexOf("](");
         const url = destination(s.slice(cut+2,-1));
         if (!url) { parent.append(s); continue; }
-        const a = add(parent, "a", s.slice(1,cut) || url.href);
-        a.href = url.href;
-        a.target = "_blank";
-        a.rel = "noopener noreferrer nofollow";
-        a.title = url.href;
+        link(parent, s.slice(1,cut), url);
         add(parent, "small", " (" + url.host + ")");
       } else {
         const n = s[0] === s[1] ? 2 : 1;
@@ -87,7 +124,7 @@ export function markdown(root, source, decorate) {
         }
         const pre = add(root,"pre");
         if (code[2]) add(pre,"small",code[2]);
-        add(pre,"code",lines.slice(from,i).join("\n"));
+        highlight(add(pre,"code"), code[2], lines.slice(from,i).join("\n"));
         decorate?.(pre, i - from);
       } else if (heading) inline(add(root,"h"+heading[1].length),heading[2]);
       else if (divider) add(root,"hr");

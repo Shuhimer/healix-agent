@@ -8,7 +8,16 @@ import { seen } from "./text.js";
 const $ = (id) => document.getElementById(id);
 const words = await fetch("/words.json", { cache: "no-store" }).then((r) => r.json());
 const terminalCommands = { en: JSON.parse(words.en.terminalCommands), ko: JSON.parse(words.ko.terminalCommands) };
-let lang = navigator.language.startsWith("ko") ? "ko" : "en";
+const preferences = history.state?.healix;
+let lang = ["en", "ko"].includes(preferences?.lang)
+  ? preferences.lang : navigator.language.startsWith("ko") ? "ko" : "en";
+function saveAppearance() {
+  try {
+    history.replaceState({ healix: {lang, theme: document.documentElement.dataset.theme} }, "");
+  } catch {
+    // A blocked history write does not prevent switching appearance.
+  }
+}
 const t = (k) => words[lang][k] ?? k;
 const icons = {
   image: "M3 4h18v16H3zM3 16l5-5 5 5 3-3 5 5M16 8h1v1h-1z",
@@ -32,7 +41,8 @@ for (const el of document.querySelectorAll("[data-icon]")) {
   svg.append(p);
   el.prepend(svg);
 }
-document.documentElement.dataset.theme = matchMedia("(prefers-color-scheme:dark)").matches ? "dark" : "light";
+document.documentElement.dataset.theme = ["dark", "light"].includes(preferences?.theme)
+  ? preferences.theme : matchMedia("(prefers-color-scheme:dark)").matches ? "dark" : "light";
 function translate() {
   document.documentElement.lang = lang;
   $("language").textContent = lang === "ko" ? "EN" : "한국어";
@@ -263,8 +273,17 @@ function list() {
     favorite.setAttribute("aria-pressed", String(favorites.has(s.id)));
     favorite.setAttribute("aria-label", t("favorites") + " · " + name);
     row.append(favorite);
+    if (hello?.role === "operator") {
+      const manage = button("…", () => manageSession(s), "manage");
+      manage.title = t("manageSession") + " · " + name;
+      manage.setAttribute("aria-label", manage.title);
+      manage.setAttribute("aria-haspopup", "dialog");
+      manage.disabled = !canManage(s);
+      row.append(manage);
+    }
     if (focusedItem?.parentElement?.dataset.id === s.id)
-      restore = focusedItem.classList.contains("favorite") ? favorite
+      restore = focusedItem.classList.contains("manage") ? row.querySelector(".manage") || item
+        : focusedItem.classList.contains("favorite") ? favorite
         : focusedItem.classList.contains("watch") ? row.querySelector(".watch") || item : item;
     frag.append(row);
   }
@@ -363,10 +382,85 @@ function pollList() {
     if (Date.now() - sampledAt >= 15000) inspect(link);
   }
 }
+function canManage(row) {
+  const tab = tabs.get(row.id);
+  return online && !stale && hello.role === "operator" &&
+    (tab ? !tab.describe().readonly : !row.controller);
+}
+function protectedTab(id) {
+  return desk.pinned(id) || tabs.get(id)?.dirty();
+}
+function manageSession(row) {
+  const id = row.id;
+  if (!canManage(row)) return;
+  const dialog = $("manageSession"), socket = link;
+  const target = [hello.hostname, row.name, id].map(seen).join(" · ");
+  $("sessionTarget").textContent = target;
+  $("renameTo").value = row.name;
+  $("manageError").textContent = "";
+  const blocked = protectedTab(id);
+  $("protectSession").hidden = !blocked;
+  const actions = [$("renameSession"), $("archiveSession"), $("deleteSession")];
+  const busy = pending => {
+    dialog.querySelector("[data-dismiss]").disabled = pending;
+    dialog.oncancel = pending ? event => event.preventDefault() : null;
+    for (const button of actions) button.disabled = pending || (blocked && button !== actions[0]);
+  };
+  busy(false);
+  const valid = () => dialog.open && socket === link &&
+    sessions.some(s => s.id === id && s.name === row.name && canManage(s));
+  $("manageForm").onsubmit = async e => {
+    e.preventDefault();
+    const button = e.submitter;
+    if (!actions.includes(button) || button.disabled) return;
+    const rename = button === $("renameSession"), remove = button === $("deleteSession");
+    if (!valid() || (!rename && protectedTab(id))) {
+      $("manageError").textContent = t("stale");
+      return;
+    }
+    if (remove && !confirm(t("deleteSessionPrompt") + "\n" + target)) return;
+    busy(true);
+    $("manageError").textContent = "";
+    try {
+      const params = {session:id};
+      if (rename) params.name = $("renameTo").value.trim();
+      if (remove) params.confirm = id;
+      const method = rename ? "session.update" : remove ? "session.delete" : "session.archive";
+      await socket.call(method, params, true);
+    } catch (err) {
+      if (dialog.open && socket === link) {
+        $("manageError").textContent = seen(err.message || t("unknown"));
+        busy(false);
+      }
+      return;
+    }
+    if (socket !== link || !online) return;
+    dialog.close();
+    if (!rename) {
+      favorites.delete(id);
+      visited.delete(id);
+      recent = recent.filter(s => s.id !== id);
+      sessions = sessions.filter(s => s.id !== id);
+      live.delete(id);
+      if (tabs.has(id)) await closeTab(id, remove);
+      remember();
+      list();
+    }
+    if (online && socket === link) await guarded(reload)();
+  };
+  dialog.showModal();
+  $("renameTo").select();
+}
+$("manageSession").onclose = () => {
+  if ($("manageSession").open) return;
+  $("sessionTarget").textContent = $("manageError").textContent = $("renameTo").value = "";
+  $("manageForm").onsubmit = null;
+};
 $("new").onclick = () => {
   if (!online || hello.role !== "operator" || !space()) return;
   menu(false);
   $("create").reset();
+  $("createError").textContent = "";
   $("cwd").value = tabs.get(focused)?.summary()?.workspace || "";
   $("dialog").showModal();
   $("sessionName").focus();
@@ -376,22 +470,32 @@ $("create").onsubmit = guarded(async (e) => {
   if (!online || hello.role !== "operator") return;
   const send = e.target.querySelector(".primary");
   if (send.disabled) return;
-  send.disabled = true;
+  const socket = link;
+  const dialog = $("dialog");
+  const cancel = dialog.querySelector("[data-dismiss]");
+  send.disabled = cancel.disabled = true;
+  dialog.oncancel = event => event.preventDefault();
+  $("createError").textContent = "";
+  let entry;
   try {
-    const entry = await link.create({
-      name: $("sessionName").value.trim(),
+    entry = await socket.create({
+      name: $("sessionName").value.trim() || undefined,
       cwd: $("cwd").value.trim() || undefined,
     });
-    $("dialog").close();
-    await reload();
-    await attach(entry.id);
-    $("prompt").focus();
   } catch (err) {
-    $("dialog").close();
-    throw err;
+    if (socket === link && $("dialog").open)
+      $("createError").textContent = seen(err.message || t("unknown"));
+    return;
   } finally {
-    send.disabled = false;
+    send.disabled = cancel.disabled = false;
+    dialog.oncancel = null;
   }
+  if (socket !== link || !online || !dialog.open) return;
+  dialog.close();
+  await reload();
+  if (socket !== link || !online) return;
+  await attach(entry.id);
+  $("prompt").focus();
 });
 // One transport per login. A pane owns its handlers for its entire lifetime.
 // Only the focused pane has the page's original IDs.
@@ -431,9 +535,11 @@ const attention = inbox(t, guarded(id => attach(id)));
 $("theme").onclick = () => {
   const d = document.documentElement.dataset;
   d.theme = d.theme === "dark" ? "light" : "dark";
+  saveAppearance();
 };
 $("language").onclick = () => {
   lang = lang === "ko" ? "en" : "ko";
+  saveAppearance();
   translate();
   health();
   list();
@@ -538,13 +644,15 @@ async function attach(id, watch = false) {
   view.refresh(view.summary());
   await view.join();
 }
-async function closeTab(id) {
+async function closeTab(id, deleted = false) {
   const view = tabs.get(id);
   if (!id || !view || (view.dirty() && !confirm(t("discardDraft")))) return;
+  const order = [...tabs.keys()], index = order.indexOf(id);
+  const neighbor = order[index+1] ?? order[index-1];
   const sub = view.dispose();
   tabs.delete(id);
   if (!tabs.size) placeholder();
-  else if (id === focused) focus(tabs.keys().next().value);
+  else if (id === focused) focus(neighbor);
   else updateTabs();
   list();
   if (!online) return;
@@ -552,7 +660,7 @@ async function closeTab(id) {
   closing.add(id);
   try {
     if (sub) await socket.call("event.unsubscribe", { sub });
-    await socket.call("session.detach", { session: id });
+    if (!deleted) await socket.call("session.detach", { session: id });
   } catch {
     // Closing this connection also releases any remaining attachment.
     socket.socket.close();
@@ -594,30 +702,48 @@ function remember() {
   }
 }
 rememberBox.onchange = () => rememberBox.checked ? remember() : forget();
+// A refused web ticket can mean a daemon restart. Retain only the layout
+// and unsent text, never a controller lease, queued RPC or decision.
+let interrupted;
+function suspendLayout() {
+  if (!hello || !focused || !/^srv_[0-9a-f]{32}$/.test(hello.server_id)) return;
+  interrupted = {
+    server: hello.server_id, role: hello.role, remember: rememberBox.checked,
+    ids: [...tabs.keys()], favorites: [...favorites], ...desk.snapshot(),
+    drafts: new Map([...tabs].map(([id, view]) => [id, view.unsent()])),
+  };
+}
 function restoreLayout() {
   if (layoutLoaded) return;
   layoutLoaded = true;
+  const previous = interrupted;
+  interrupted = null;
+  if (previous && (previous.server !== hello.server_id || previous.role !== hello.role)) return forget();
   let data;
   try {
-    data = JSON.parse(sessionStorage.getItem(layoutKey));
+    data = previous ?? JSON.parse(sessionStorage.getItem(layoutKey));
   } catch { return forget(); }
   if (!data || data.server !== hello.server_id || !tabs.has("") ||
       ![data.ids, data.pins, data.favorites].every(Array.isArray)) return forget();
   const known = new Map(sessions.map(s => [s.id, s]));
-  const valid = id => /^ses_[0-9a-f]{32}$/.test(id) && known.has(id);
+  const valid = id => /^ses_[0-9a-f]{32}$/.test(id) && (previous || known.has(id));
   const ids = new Set(data.ids.slice(0, 8).filter(valid));
   for (const id of data.favorites.slice(0, 100)) if (valid(id)) favorites.add(id);
   if (ids.size && !desk.valid(data,ids)) return forget();
   if (ids.size) {
     tabs.get("").dispose();
     tabs.delete("");
-    for (const id of ids) tabs.set(id, pane(id, known.get(id), true));
+    for (const id of ids) {
+      const view = pane(id, known.get(id), true);
+      if (previous) view.restoreText(previous.drafts.get(id));
+      tabs.set(id, view);
+    }
     focus(ids.has(data.active) ? data.active : ids.values().next().value);
     desk.restore(data, ids);
     translate();
     visibility();
   }
-  rememberBox.checked = true;
+  rememberBox.checked = previous?.remember ?? true;
   remember();
   list();
 }
@@ -658,6 +784,7 @@ function clearTabs() {
   desk.reset();
   $("diff").replaceChildren();
   $("create").reset();
+  $("createError").textContent = "";
   $("search").value = "";
   placeholder();
 }
@@ -666,7 +793,7 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden) wake();
 });
 window.addEventListener("beforeunload", (e) => {
-  if ([...tabs.values()].some((v) => v.dirty())) {
+  if ([...tabs.values()].some((v) => v.dirty()) || [...(interrupted?.drafts.values() ?? [])].some(Boolean)) {
     e.preventDefault();
     e.returnValue = true;
   }
@@ -709,6 +836,7 @@ function pane(sid, summary, watch = false) {
     controlRevision = 0,
     epoch = 0,
     delivery = {},
+    previousInput = "",
     composing = false;
   const feed = $("feed"),
     scroll = $("scroll"),
@@ -1414,17 +1542,24 @@ function pane(sid, summary, watch = false) {
             " " +
             a.risk,
         ),
-        said("pre", String(a.tool) + " " + JSON.stringify(a.args, null, 2)),
         said("p", t("reason") + " " + (a.reason || a.context?.summary || "")),
       );
       const wait = node("time");
       wait.dateTime = a.requested_at || "";
       wait.textContent = timeSince(wait.dateTime);
       if (wait.textContent) decision.firstElementChild.append(" · ", wait);
-      decision.insertBefore(expandText("approval", decision.querySelector("pre"), rearm), decision.querySelector("pre").nextSibling);
       if (a.context?.why) decision.append(said("p", t("why") + ": " + a.context.why));
-      const whole = !a.context?.diff || showDiff(decision, a.context.diff);
-      if (!whole) decision.append(node("p", "", t("terminal")));
+      const diff = a.context?.diff;
+      const raw = said(diff ? "code" : "pre", String(a.tool) + " " + JSON.stringify(a.args, null, 2));
+      if (diff) decision.append(said("b", [a.tool, a.args?.path].filter(Boolean).join(" · ")));
+      const whole = !diff || showDiff(decision, diff);
+      if (diff) {
+        const details = node("details");
+        details.append(node("summary", "", t("approvalArgs")), raw, expandText("approvalArgs", raw, rearm));
+        decision.append(expandText("changes", decision.querySelector("pre"), rearm), details);
+      } else {
+        decision.append(raw, expandText("approval", raw, rearm));
+      }
       const decide = (answer) =>
         resolve("approval.resolve", { id: a.id, decision: answer, fingerprint: a.fingerprint });
       const yes = button(t("approve"), () => decide("approve"), "primary");
@@ -1439,8 +1574,19 @@ function pane(sid, summary, watch = false) {
         named = () => !!host && confirm.value === host;
         decision.append(confirm);
       }
+      // Keep the controls outside the scrolling content, even for truncated diffs.
+      const proposal = node("div", "proposal");
+      proposal.tabIndex = 0;
+      proposal.append(...decision.childNodes);
+      const hint = node("div", "approval-hint");
+      hint.setAttribute("role", "status");
+      decision.append(proposal, hint);
       allow = () => {
-        yes.disabled = !meant() || !whole || !named() || !a.fingerprint || !a.args;
+        const reason = !whole ? "terminal" : !a.fingerprint || !a.args ? "approvalMissing"
+          : !named() ? "type" : !meant() ? "approvalWait" : "";
+        yes.disabled = !!reason;
+        const message = reason ? t(reason) : "";
+        if (hint.textContent !== message) hint.textContent = message;
       };
       actions.append(button(t("deny"), () => decide("deny")));
       const task = running;
@@ -1950,20 +2096,29 @@ function pane(sid, summary, watch = false) {
     sync();
     if (!composing) commands.input();
   };
-  draft.oncompositionstart = () => {
+  draft.addEventListener("compositionstart", () => {
     composing = true;
     commands.reset();
-  };
-  draft.oncompositionend = () => {
+  });
+  draft.addEventListener("compositionend", () => {
     composing = false;
     commands.input();
-  };
+  });
   draft.onkeydown = (e) => {
-    if (!e.isComposing && !composing && e.keyCode !== 229 && commands.key(e)) {
+    if (e.isComposing || composing || e.keyCode === 229) return;
+    if (commands.key(e)) {
       e.preventDefault();
       return;
     }
-    if (e.key === "Enter" && !e.shiftKey && !e.isComposing && !composing && e.keyCode !== 229) {
+    if (e.key === "ArrowUp" && !e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey &&
+        !draft.value && previousInput && canAct()) {
+      e.preventDefault();
+      draft.value = previousInput;
+      draft.setSelectionRange(draft.value.length, draft.value.length);
+      draft.dispatchEvent(new Event("input", { bubbles: true }));
+      return;
+    }
+    if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       if (!$("send").disabled) $("compose").requestSubmit();
     }
@@ -1982,6 +2137,8 @@ function pane(sid, summary, watch = false) {
     if (attempt === delivery) {
       attempt.uncertain = false;
       if (attempt.imageRevision === image.revision()) image.clear();
+      // Keep only this pane's last acknowledged input, in memory.
+      if (attempt.session === sid && attempt.input) previousInput = attempt.input;
       if (draft.value === attempt.input) draft.value = "";
       attempt.input = "";
     }
@@ -2111,6 +2268,10 @@ function pane(sid, summary, watch = false) {
       const status = count ? (waiting.length ? "approval" : "question")
         : active || current?.agents || current?.processes ? "busy" : taskFailed ? "failed" : "";
       return { ...current, id: sid, status, count: count || 1 };
+    },
+    unsent: () => draft.value,
+    restoreText(text) {
+      draft.value = text;
     },
     dirty: () => !!(draft.value || image.data() || image.pending() || delivery.pending || delivery.uncertain || typed.size),
     describe: () => ({
@@ -2300,9 +2461,13 @@ function stopRetry() {
 function signIn(message = "") {
   stopRetry();
   $("connection").hidden = true;
-  if (message === "ended") clearTabs();
+  if (message === "ended") {
+    suspendLayout();
+    clearTabs();
+  }
   document.title = "HEALIX";
   $("workspace").hidden = true;
+  $("auth").open = true;
   $("auth").hidden = false;
   $("error").textContent = message && t(message);
   $("code").focus();
@@ -2319,6 +2484,7 @@ function lock() {
   $("healthPanel").close();
   $("confirmLogout").close();
   $("dialog").close();
+  $("manageSession")?.close();
   $("files").close();
   menu(false);
   status();
@@ -2393,6 +2559,8 @@ function connect() {
         socket.socket.close();
         lock();
         clearTabs();
+        interrupted = null;
+        hello = null;
         signIn(info.protocol !== 1 ? "incompatible" : "identity");
         return;
       }
@@ -2400,6 +2568,7 @@ function connect() {
       online = true;
       $("host").textContent = info.hostname;
       $("workspace").hidden = false;
+      $("auth").open = false;
       $("auth").hidden = true;
       status();
       await inspect(socket);
@@ -2456,6 +2625,7 @@ $("logout").onclick = () => {
 };
 $("discardLogout").onclick = logout;
 async function logout() {
+  interrupted = null;
   stopRetry();
   $("connection").hidden = true;
   // Without the key nobody can use what the server may still remember.
@@ -2471,4 +2641,8 @@ async function logout() {
 window.addEventListener("pagehide", () => {
   link?.socket.close();
 });
+// Before the module is ready the native dialog records the submit button,
+// without navigating, copying the code or placing it in the URL.
+const earlyLogin = $("auth").returnValue === "login";
 connect();
+if (earlyLogin && !key) $("login").requestSubmit();
