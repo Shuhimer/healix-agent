@@ -2467,6 +2467,7 @@ function signIn(message = "") {
   }
   document.title = "HEALIX";
   $("workspace").hidden = true;
+  $("auth").open = true;
   $("auth").hidden = false;
   $("error").textContent = message && t(message);
   $("code").focus();
@@ -2567,6 +2568,7 @@ function connect() {
       online = true;
       $("host").textContent = info.hostname;
       $("workspace").hidden = false;
+      $("auth").open = false;
       $("auth").hidden = true;
       status();
       await inspect(socket);
@@ -2639,8 +2641,8 @@ async function logout() {
 window.addEventListener("pagehide", () => {
   link?.socket.close();
 });
+// Before the module is ready the native dialog records the submit button,
+// without navigating, copying the code or placing it in the URL.
+const earlyLogin = $("auth").returnValue === "login";
 connect();
-if ($("login").dataset.queued) {
-  delete $("login").dataset.queued;
-  if (!key) $("login").requestSubmit();
-}
+if (earlyLogin && !key) $("login").requestSubmit();

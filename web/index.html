@@ -11,7 +11,6 @@
   <link rel="stylesheet" href="/app.css" />
   <link rel="stylesheet" href="/layout.css" />
   <link rel="stylesheet" href="/completion.css" />
-  <script src="/login.js"></script>
   <script type="module" src="/app.js"></script>
   <body>
     <div id="connection" hidden>
@@ -19,10 +18,10 @@
       <button id="reconnect" data-t="reconnect"></button>
       <button id="storageDetails" data-t="health" aria-haspopup="dialog" hidden></button>
     </div>
-    <div id="auth">
+    <dialog id="auth" open aria-labelledby="signTitle">
       <form id="login" method="dialog">
         <img src="/mark.svg" alt="" width="48" height="48" />
-        <h1 data-t="sign"></h1>
+        <h1 id="signTitle" data-t="sign"></h1>
         <p data-t="codeHint"></p>
         <label for="code" data-t="code"></label>
         <input
@@ -33,10 +32,10 @@
           autocapitalize="off"
           spellcheck="false"
         />
-        <button class="primary" data-t="enter"></button>
+        <button class="primary" value="login" data-t="enter"></button>
         <p id="error" role="alert"></p>
       </form>
-    </div>
+    </dialog>
     <div id="workspace" hidden>
       <aside id="sidebar">
         <div class="brand">

@@ -2038,6 +2038,7 @@ async function exercise() {
     const closing = originalPanes.find(p => p.id === closingId);
     await pinnedClose.click();
     await until(async () => await visiblePanes.count() === 3, "keep three sessions on closing one");
+    assert.match(await page.locator(".layout-current .layout-title").innerText(), /slot-4/);
     // In a grid of two independent columns, the sibling occupies the
     // entire vacated column. Neither of the two opposite panes should move.
     const survivors = await positionsOfPanes();

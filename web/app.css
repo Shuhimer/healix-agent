@@ -128,7 +128,15 @@ form input:focus,
   outline: 2px solid var(--green);
   outline-offset: 2px;
 }
+#auth:not([open]) { display: none; }
 #auth {
+  position: static;
+  margin: 0;
+  width: 100%;
+  max-height: none;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
   display: grid;
   height: 100%;
   place-items: center;

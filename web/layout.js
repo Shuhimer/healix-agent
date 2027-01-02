@@ -141,7 +141,11 @@ export function layout(root, t, callbacks) {
       update(tabs, active);
     }),
     grid: action(controls, "grid", () => {
-      const ids = [...new Set([...leaves(tree), ...pins, ...tabs.map((tab) => tab.id)])];
+      // Fill free slots from the active tab outward. Its next focus
+      // target can then stay on screen when a grid pane closes.
+      const index = tabs.findIndex(tab => tab.id === active);
+      const nearby = tabs.slice(index + 1).concat(tabs.slice(0,index).reverse());
+      const ids = [...new Set([...leaves(tree), ...pins, ...nearby.map(tab => tab.id)])];
       setTree(preset(ids, "grid"));
     }),
     right: action(controls, "right", () => split("right")),
