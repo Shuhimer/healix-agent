@@ -145,7 +145,9 @@ impl Runtime {
         let summary = redact(&a.summary);
         let exec_id = new_id("exe");
         let record = |status: &str, note: &str| {
-            self.db.exec(
+            let denied = if status == "denied" { s.live().turn.as_ref().map(|t| t.id.clone()) } else { None };
+            self.db.record_execution(
+                denied.as_deref(),
                 "INSERT INTO tool_executions(id,session_id,call_id,tool,risk,mutates,args,status,summary,started_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
                 params![
                     exec_id, s.id, call.id, tool.name, a.risk.to_string(), a.mutates,
@@ -557,7 +559,8 @@ impl Runtime {
                     }
                     if let Some(why) = refused {
                         let sql = "UPDATE tool_executions SET status='denied', finished_at=?2 WHERE id=?1";
-                        self.db.exec(sql, params![exec_id, now()])?;
+                        let denied = s.live().turn.as_ref().map(|t| t.id.clone());
+                        self.db.record_execution(denied.as_deref(), sql, params![exec_id, now()])?;
                         ui.event(AgentEvent::ToolFinished {
                             call_id: p.call.id.clone(),
                             tool: tool.name.clone(),

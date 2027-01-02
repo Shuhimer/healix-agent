@@ -5,6 +5,16 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Use the local calling directory for new scheduled prompts and monitor
+  investigations. Show the execution directory and denied action counts
+  in schedule commands, including `schedule show NAME`. Restart older
+  daemons before upgrading to database schema 17.
+- Report empty model replies in the CLI, web and JSON. An unanswered
+  `run` without tool work exits with code 1. Preserve completed tool work
+  and warn when its final text is missing.
+
 ## [0.1.9] - 2027-01-02
 
 ### Changed

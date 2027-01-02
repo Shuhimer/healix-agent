@@ -483,14 +483,7 @@ fn changed(v: &Value) -> String {
 /// remote one.
 pub fn new_session(n: &NewSession, local: bool, link: &Link) -> Result<Value> {
     check_effort(n, link)?;
-    let cwd = match (&n.cwd, &n.workspace) {
-        (_, Some(_)) => None,
-        (Some(d), _) if local => Some(std::path::absolute(d)?.to_string_lossy().into_owned()),
-        (Some(d), _) => Some(d.clone()),
-        (None, _) if local => Some(std::env::current_dir()?.to_string_lossy().into_owned()),
-        // The remote account's home directory.
-        (None, _) => None,
-    };
+    let cwd = if n.workspace.is_none() { session_cwd(n.cwd.as_deref(), local)? } else { None };
     Ok(obj(&[
         ("profile", json!(n.profile)),
         ("model", json!(n.model)),
@@ -591,7 +584,20 @@ fn monitor_spec(name: &str, a: &MonitorSpecArgs) -> Result<Value> {
     ]))
 }
 
-fn schedule_spec(name: &str, a: &ScheduleSpecArgs) -> Result<Value> {
+/// Resolve paths only on the machine that owns them. In particular, do not
+/// disclose the client's working directory to a remote daemon.
+fn session_cwd(cwd: Option<&str>, local: bool) -> Result<Option<String>> {
+    if !local {
+        return Ok(cwd.map(str::to_owned));
+    }
+    let dir = match cwd {
+        Some(d) => std::path::absolute(d)?,
+        None => std::env::current_dir()?,
+    };
+    Ok(Some(dir.to_string_lossy().into_owned()))
+}
+
+fn schedule_spec(name: &str, a: &ScheduleSpecArgs, local: bool) -> Result<Value> {
     let when = if let Some(c) = &a.cron {
         json!({"cron": c})
     } else if let Some(n) = a.every {
@@ -602,7 +608,8 @@ fn schedule_spec(name: &str, a: &ScheduleSpecArgs) -> Result<Value> {
         bail!(Exit(exit::USAGE, view::t("err.say_when")));
     };
     let what = if let Some(p) = &a.prompt {
-        obj(&[("type", json!("prompt")), ("prompt", json!(p)), ("session", json!(a.session)), ("cwd", json!(a.cwd))])
+        let cwd = if a.session.is_none() { session_cwd(a.cwd.as_deref(), local)? } else { None };
+        obj(&[("type", json!("prompt")), ("prompt", json!(p)), ("session", json!(a.session)), ("cwd", json!(cwd))])
     } else if let Some(k) = &a.report {
         json!({"type": "report", "kind": k})
     } else if let Some(n) = &a.action {
@@ -785,6 +792,35 @@ async fn follow(link: &Arc<Link>, filter: Filter, after: i64, out: &Out<'_>, unt
     Ok(0)
 }
 
+fn folder(v: &Value, monitor: bool) -> String {
+    let path = if monitor { &v["investigation_cwd"] } else { &v["cwd"] };
+    let value = if !path.is_null() {
+        view::cell(path)
+    } else if !monitor && v["spec"]["action"]["session"].is_string() {
+        // A previous daemon only returns the definition.
+        view::tf("ops.session_folder", &[("session", &view::cell(&v["spec"]["action"]["session"]))])
+    } else if !monitor && v["spec"]["action"]["cwd"].is_string() {
+        view::cell(&v["spec"]["action"]["cwd"])
+    } else if (monitor && v["on_event"] == "investigate") || (!monitor && v["spec"]["action"]["type"] == "prompt") {
+        view::t("ops.host_home")
+    } else {
+        return String::new();
+    };
+    let key = if monitor { "ops.investigation_folder" } else { "ops.schedule_folder" };
+    view::tf(key, &[("path", &value)])
+}
+
+/// A folder must be readable in full, even when the table is narrow.
+fn with_folders(mut list: String, rows: &Value, monitor: bool) -> String {
+    for row in rows.as_array().into_iter().flatten() {
+        let line = folder(row, monitor);
+        if !line.is_empty() {
+            list.push_str(&format!("\n{}  {line}", view::cell(&row["name"])));
+        }
+    }
+    list
+}
+
 pub async fn exec(link: &Arc<Link>, op: Op, local: bool, out: &Out<'_>) -> Result<i32> {
     let lang = out.lang;
     // Most commands are one request and one way to show the answer.
@@ -923,7 +959,7 @@ pub async fn exec(link: &Arc<Link>, op: Op, local: bool, out: &Out<'_>) -> Resul
         },
         Op::Monitor { cmd } => match cmd {
             MonitorCmd::List => get!("monitor.list", json!({}), |v| {
-                view::list(
+                let table = view::list(
                     v,
                     &[
                         ("name", "NAME"),
@@ -933,11 +969,30 @@ pub async fn exec(link: &Arc<Link>, op: Op, local: bool, out: &Out<'_>) -> Resul
                         ("last_run_at", "CHECKED"),
                         ("summary", "LAST RESULT"),
                     ],
-                )
+                );
+                with_folders(table, v, true)
             }),
             MonitorCmd::Add { name, spec } => {
-                let v = link.act("monitor.create", json!({"spec": monitor_spec(&name, &spec)?})).await?;
-                out.put(&v, |_| out.lang.tf("ops.monitor_added", &[("name", &name)]));
+                let mut definition = monitor_spec(&name, &spec)?;
+                let supports = link.hello().capabilities.iter().any(|c| c == "monitor.investigation_cwd");
+                if spec.cwd.is_some() && definition["on_event"] != "investigate" {
+                    bail!(Exit(exit::USAGE, out.lang.t("err.investigation_cwd")));
+                }
+                if spec.cwd.is_some() && !supports {
+                    bail!(out.lang.tf("update.daemon_old", &[("program", healix_core::brand::BIN_NAME)]));
+                }
+                if supports
+                    && definition["on_event"] == "investigate"
+                    && definition["investigation_cwd"].is_null()
+                    && let Some(cwd) = session_cwd(spec.cwd.as_deref(), local)?
+                {
+                    definition["investigation_cwd"] = json!(cwd);
+                }
+                let v = link.act("monitor.create", json!({"spec": definition})).await?;
+                out.put(&v, |v| {
+                    let title = out.lang.tf("ops.monitor_added", &[("name", &name)]);
+                    format!("{title}\n{}", folder(v, true)).trim_end().to_owned()
+                });
             }
             MonitorCmd::Show { name } => get!("monitor.get", json!({"name": name}), pretty),
             MonitorCmd::Enable { name } => act!("monitor.enable", json!({"name": name}), "enabled"),
@@ -968,7 +1023,7 @@ pub async fn exec(link: &Arc<Link>, op: Op, local: bool, out: &Out<'_>) -> Resul
         },
         Op::Schedule { cmd } => match cmd {
             ScheduleCmd::List => get!("schedule.list", json!({}), |v| {
-                view::list(
+                let table = view::list(
                     v,
                     &[
                         ("name", "NAME"),
@@ -978,13 +1033,39 @@ pub async fn exec(link: &Arc<Link>, op: Op, local: bool, out: &Out<'_>) -> Resul
                         ("next_run", "NEXT"),
                         ("last_run", "LAST"),
                         ("last_status", "RESULT"),
+                        ("last_denied_count", "DENIED"),
                     ],
-                )
+                );
+                with_folders(table, v, false)
             }),
+            ScheduleCmd::Show { name } => {
+                let rows = link.get("schedule.list", json!({})).await?;
+                let row = rows
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|v| v["name"] == name || v["id"] == name)
+                    .with_context(|| out.lang.tf("err.no_schedule", &[("name", &name)]))?;
+                out.put(row, |v| {
+                    let mut text = pretty(v);
+                    if v["cwd"].is_null() {
+                        text = format!("{}\n{text}", folder(v, false)).trim_start().to_owned();
+                    }
+                    if let Some(n) = v["last_denied_count"].as_u64().filter(|n| *n > 0) {
+                        text.push_str(&format!(
+                            "\n{}",
+                            out.lang.tf("ops.schedule_denied", &[("count", &n.to_string())])
+                        ));
+                    }
+                    text
+                });
+            }
             ScheduleCmd::Add { name, spec } => {
-                let v = link.act("schedule.create", json!({"spec": schedule_spec(&name, &spec)?})).await?;
+                let v = link.act("schedule.create", json!({"spec": schedule_spec(&name, &spec, local)?})).await?;
                 out.put(&v, |v| {
-                    out.lang.tf("ops.schedule_added", &[("name", &name), ("next", &view::cell(&v["next_run"]))])
+                    let title =
+                        out.lang.tf("ops.schedule_added", &[("name", &name), ("next", &view::cell(&v["next_run"]))]);
+                    format!("{title}\n{}", folder(v, false)).trim_end().to_owned()
                 });
             }
             ScheduleCmd::Remove { name } => act!("schedule.remove", json!({"name": name}), "removed"),
@@ -997,6 +1078,7 @@ pub async fn exec(link: &Arc<Link>, op: Op, local: bool, out: &Out<'_>) -> Resul
                     &[
                         ("due_at", "DUE"),
                         ("status", "STATUS"),
+                        ("denied_count", "DENIED"),
                         ("attempt", "ATTEMPT"),
                         ("started_at", "STARTED"),
                         ("detail", "DETAIL"),
@@ -1761,4 +1843,24 @@ async fn report(link: &Arc<Link>, r: Report, out: &Out<'_>) -> Result<i32> {
         None => (out.write)(&view::clean(&text)),
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod schedule_tests {
+    use super::*;
+
+    #[test]
+    fn a_relative_schedule_directory_belongs_to_the_client() {
+        let a = ScheduleSpecArgs {
+            every: Some(600),
+            prompt: Some("test".into()),
+            cwd: Some("child".into()),
+            ..Default::default()
+        };
+        let v = schedule_spec("local", &a, true).unwrap();
+        assert_eq!(v["action"]["cwd"], json!(std::env::current_dir().unwrap().join("child")));
+        assert_eq!(schedule_spec("remote", &a, false).unwrap()["action"]["cwd"], "child");
+        let a = ScheduleSpecArgs { cwd: None, ..a };
+        assert!(schedule_spec("remote", &a, false).unwrap()["action"].get("cwd").is_none());
+    }
 }

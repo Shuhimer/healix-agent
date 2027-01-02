@@ -686,6 +686,23 @@ healix incident list
 healix report weekly --format html
 ```
 
+When adding a local prompt schedule, the default directory is where you run
+`healix schedule add`. A relative `-C` resolves there. With `--session NAME`
+the session's folder takes precedence over `-C`. A new local monitor with
+`--on-event investigate` also starts new investigation sessions in the
+directory where you added the monitor. Use `-C` to select a different
+investigation directory. This does not relocate its checks.
+With `--remote` the default is the remote account's home. Supply an absolute
+remote path to select another directory for a prompt. Existing definitions
+keep their directories.
+
+Check the directory with `healix schedule list` or `healix schedule show NAME`.
+A prompt may complete with denied actions. Check DENIED in the list or in
+`healix schedule history NAME`. A denial alone never triggers a retry.
+JSON includes `cwd` and `last_denied_count` for a schedule and `denied_count`
+for each run. Older runs have no count. Stop an older daemon before upgrading
+to schema 17 and start it again with the new executable.
+
 Each scheduled prompt has its own session. Changing the working directory
 starts a fresh session on the next run and leaves the earlier conversation
 intact. Use `--session NAME` to continue a specific session instead.

@@ -40,6 +40,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/014_unattended.sql"),
     include_str!("migrations/015_metered_usage.sql"),
     include_str!("migrations/016_reported_cost.sql"),
+    include_str!("migrations/017_schedule_denials.sql"),
 ];
 
 /// Clones share a writer and a small pool of WAL readers.
@@ -208,6 +209,29 @@ impl Db {
 
     pub fn exec(&self, sql: &str, p: impl rusqlite::Params) -> Result<usize> {
         self.with(|c| c.execute(sql, p))
+    }
+
+    /// Count a scheduled refusal with the execution record, even if the daemon
+    /// dies before the run ends. Use the task key, never a session or timestamp.
+    pub fn record_execution(&self, denied_task: Option<&str>, sql: &str, p: impl rusqlite::Params) -> Result<usize> {
+        let Some((run, attempt)) = denied_task
+            .and_then(|id| id.strip_prefix("tsk_"))
+            .and_then(|key| key.rsplit_once('-'))
+            .filter(|(run, _)| run.starts_with("run_"))
+        else {
+            return self.exec(sql, p);
+        };
+        self.tx(|c| {
+            let rows = c.execute(sql, p)?;
+            if rows == 1 {
+                c.execute(
+                    "UPDATE schedule_runs SET denied_count=denied_count+1
+                     WHERE id=?1 AND CAST(attempt AS TEXT)=?2 AND status='running'",
+                    params![run, attempt],
+                )?;
+            }
+            Ok(rows)
+        })
     }
 
     /// Run a query and return each row as a JSON object. The columns in
@@ -1009,6 +1033,48 @@ mod tests {
         db.backup(&copy).unwrap();
         let sum = Db::open(&copy).unwrap().count("SELECT sum(reported_picousd) FROM usage_daily", []).unwrap();
         assert_eq!(sum, 6_720_000);
+    }
+
+    #[test]
+    fn scheduled_denials_belong_to_the_running_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("old.db");
+        let old = Connection::open(&p).unwrap();
+        MIGRATIONS[..16].iter().for_each(|m| old.execute_batch(m).unwrap());
+        old.pragma_update(None, "user_version", 16).unwrap();
+        let spec = r#"{"name":"a","action":{"type":"prompt","prompt":"check"}}"#;
+        old.execute("INSERT INTO schedules(id,name,spec,created_at,updated_at) VALUES('a','a',?1,'t','t')", [spec])
+            .unwrap();
+        old.execute(
+            "INSERT INTO schedule_runs(id,schedule_id,due_at,status,started_at) VALUES('old','a','t','completed','t')",
+            [],
+        )
+        .unwrap();
+        drop(old);
+        let db = Db::open(&p).unwrap();
+        assert_eq!(db.count("SELECT count(*) FROM schedules WHERE spec=?1", [spec]).unwrap(), 1);
+        assert_eq!(db.count("SELECT count(*) FROM schedule_runs WHERE denied_count IS NULL", []).unwrap(), 1);
+        db.exec(
+            "INSERT INTO schedule_runs(id,schedule_id,due_at,status,started_at,attempt,denied_count)
+                 VALUES('run_a','a','u','running','u',2,0)",
+            [],
+        )
+        .unwrap();
+        let record = |task, id| {
+            db.record_execution(
+                Some(task),
+                "INSERT INTO tool_executions(id,session_id,call_id,tool,risk,args,status,started_at)
+             VALUES(?1,'s','call','write','R2','{}','denied','u')",
+                [id],
+            )
+        };
+        record("tsk_run_a-1", "late").unwrap();
+        record("tsk_run_a-2", "one").unwrap();
+        assert!(record("tsk_run_a-2", "one").is_err());
+        record("tsk_run_a-2", "two").unwrap();
+        db.exec("UPDATE schedule_runs SET status='completed' WHERE id='run_a'", []).unwrap();
+        record("tsk_run_a-2", "after").unwrap();
+        assert_eq!(db.count("SELECT denied_count FROM schedule_runs WHERE id='run_a'", []).unwrap(), 2);
     }
 
     #[test]

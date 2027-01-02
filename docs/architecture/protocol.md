@@ -42,6 +42,19 @@ on older servers and for sessions that do not need inference.
 | agent, process, client, workspace, memory, learning, skill, tool, provider, resource, audit, policy | listing and what the command of the same name does |
 | monitor, schedule, incident, remediation, notification, report | the same functions the agent's tools use |
 
+### Scheduled prompts and investigations
+
+In `schedule.create` the prompt action can include an absolute host `cwd`.
+An explicit session uses its own workspace. The schedule response and
+`schedule.list` include `cwd` and `last_denied_count`. Each `schedule.runs`
+entry includes `denied_count`. Treat a missing or null count as unknown.
+The count is independent of completion and does not change retries.
+
+With capability `monitor.investigation_cwd`, an operator can set
+`spec.investigation_cwd` for new automatic investigation sessions.
+This field leaves the check's directory and maker limits unchanged.
+Clients omit the field on older daemons.
+
 ### Dashboard task pages
 
 With capability `live_sessions`, observers and operators can call
