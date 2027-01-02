@@ -673,6 +673,10 @@ HEALIX never sends this request automatically. A request does not prove
 termination. If the state is unknown or no command was recorded, inspect
 the host directly. Windows normally closes the Job Object on exit.
 
+New recordings identify the process even when a shell replaces itself
+with another executable. Older records may show `unknown` after an
+upgrade. HEALIX refuses to stop a process whose identity it cannot verify.
+
 ## Several sessions in one directory
 
 ```sh

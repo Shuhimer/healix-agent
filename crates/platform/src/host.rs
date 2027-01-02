@@ -151,9 +151,21 @@ impl Sampler {
     }
 }
 
-/// Distinguishes a process from a later one with the same number. `None` if
-/// there is no such process.
-pub fn process_identity(pid: u32) -> Option<String> {
+mod identity;
+pub use identity::process_identity;
+
+/// Old background rows recorded epoch seconds and the executable name.
+/// Accept an exact legacy match for display only. Never permit this fallback
+/// for foreground commands or as authority to send a signal.
+pub fn background_matches(pid: u32, saved: &str) -> bool {
+    if saved.split_once(':').is_some_and(|(stamp, _)| stamp.parse::<u64>().is_ok()) {
+        legacy_identity(pid).as_deref() == Some(saved)
+    } else {
+        process_identity(pid).as_deref() == Some(saved)
+    }
+}
+
+fn legacy_identity(pid: u32) -> Option<String> {
     let mut sys = System::new_with_specifics(sysinfo::RefreshKind::nothing()).ok()?;
     let pid = sysinfo::Pid::from_u32(pid);
     sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, ProcessRefreshKind::nothing());
@@ -245,6 +257,19 @@ mod tests {
     }
 
     #[test]
+    fn background_compatibility_does_not_relax_matching() {
+        let pid = std::process::id();
+        let saved = process_identity(pid).unwrap();
+        let old = legacy_identity(pid).unwrap();
+        assert_ne!(saved, old);
+        assert!(background_matches(pid, &saved));
+        assert!(background_matches(pid, &old));
+        assert!(!background_matches(pid, ""));
+        assert!(!background_matches(pid, &format!("{saved}1")));
+        assert!(!background_matches(pid, &format!("{old}1")));
+    }
+
+    #[test]
     fn samples_are_plausible() {
         let mut s = Sampler::new().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(250));
@@ -252,5 +277,34 @@ mod tests {
         assert!((0.0..=100.0).contains(&u.cpu_percent) && u.memory_percent > 0.0 && u.memory_percent <= 100.0, "{u:?}");
         assert!(s.own_rss_mb() > 0);
         assert!(s.processes("").iter().any(|p| p.pid == std::process::id()));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod exec_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn identity_survives_an_exec_in_place() {
+        // Observe the shell both before and after a guaranteed exec, without sleeps.
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "echo ready; read go; exec cat"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert_eq!(output.next().unwrap().unwrap(), "ready");
+        let before = process_identity(child.id()).unwrap();
+        writeln!(input, "go\nafter").unwrap();
+        assert_eq!(output.next().unwrap().unwrap(), "after");
+        let after = process_identity(child.id()).unwrap();
+        drop(input);
+        assert!(child.wait().unwrap().success());
+        assert_eq!(before, after);
+        assert_eq!(process_identity(child.id()), None);
     }
 }

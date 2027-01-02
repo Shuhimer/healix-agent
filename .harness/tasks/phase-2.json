@@ -67,6 +67,11 @@
     ],
     "status": "verified",
     "tests": [
+      "crates/app/tests/operations.rs::shell_commands_survive_daemon_loss_across_exec",
+      "crates/app/tests/operations.rs::a_background_shell_that_execs_can_still_be_identified",
+      "crates/platform/src/host.rs::identity_survives_an_exec_in_place",
+      "crates/platform/src/host.rs::background_compatibility_does_not_relax_matching",
+      "crates/platform/src/host/identity.rs::reused_pid_and_replaced_image_are_distinct_cases",
       "crates/app/tests/operations.rs::foreground_command_survives_killed_daemon",
       "crates/app/tests/operations.rs::foreground_command_survives_killed_standalone",
       "crates/server/src/rpc.rs::a_lost_read_command_stays_interrupted_and_stop_checks_session_access",
@@ -81,6 +86,9 @@
       "cargo xtask test-service"
     ],
     "files": [
+      "crates/platform/src/host/identity.rs",
+      "crates/server/src/server.rs",
+      "crates/app/tests/operations.rs",
       "crates/server/src/tasks/foreground.rs",
       "crates/platform/src/host.rs",
       "docs/adr/0111-interrupted-commands.md",
@@ -91,6 +99,7 @@
       "systemd's watchdog and the memory limits have no end-to-end test"
     ],
     "evidence": [
+      "Linux x86_64, Rust 1.97.0: before the fix, exec changed the same PID's identity and daemon recovery reported unknown for sleep and Python and lost for a background shell. After the fix 5 host and 17 operations tests passed, including explicit stop after SIGKILL, compound and explicit exec commands, stale identities, legacy matches and exited processes. Simulated PID reuse uses different start ticks.",
       "Linux x86_64, Rust 1.97.0: SIGKILL of a daemon and standalone runner during a real command with a mock model left a live child but no PID in task show before the fix. Both tests now verify masking, identity checks, explicit stop and no replay. The standalone test advances the dead owner's lease. Windows Job Object behavior requires native Windows CI.",
       "Linux x86_64, Rust 1.97.0: simulated lost tool replies across daemon restarts and interrupted or cancelled scheduled prompts against a local fake host.",
       "GitHub Actions run 51106132599 (2026-12-22): Linux x86_64 and Windows Server 2025"
