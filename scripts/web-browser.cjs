@@ -1,6 +1,7 @@
 // Developer-only E2E. Node 24+, Playwright, and a local Chromium installation.
 // node scripts/web-browser.cjs PATH_TO_HEALIX [CAPTURE_DIRECTORY]
 const assert = require("node:assert/strict");
+const { isDeepStrictEqual } = require("node:util");
 const { execFileSync, spawn } = require("node:child_process");
 const { createInterface } = require("node:readline");
 const { randomUUID } = require("node:crypto");
@@ -505,6 +506,9 @@ async function exerciseSplit(browser, url) {
   const positions = await boxes();
   await page.reload();
   await until(async () => (await boxes()).every(Boolean), "all four panes restored");
+  // A health notice can change the available height after attachments
+  // arrive. Wait for the exact pre-reload geometry, including every ratio.
+  await until(async () => isDeepStrictEqual(await boxes(), positions), "restored pane geometry");
   assert.deepEqual(await boxes(), positions);
   assert.deepEqual((await saved()).tree, snapshot.tree);
   const restore = async layout => {
