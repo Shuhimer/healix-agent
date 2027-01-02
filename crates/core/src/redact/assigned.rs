@@ -9,18 +9,63 @@ use std::cell::Cell;
 use std::ops::Range;
 use std::sync::LazyLock;
 
-// A service key is a credential. Generic keys also name sort orders and
-// database fields. Only token and credential words with a clear boundary
-// are added, including the capital letter in a camelCase ending.
+// Match the complete name before deciding whether its value needs inspection.
+// The preview must stop before seeing the value, including for ambiguous keys.
 pub(super) const SENSITIVE: &str = r"password|passwd|secret|secret[_\-]?key|api[_\-]?key|access[_\-]?key|auth[_\-]?token|access[_\-]?token|private[_\-]?key|service[_\-]?key|authorization|(?:\b|[_-])(?:token|credentials?)|(?-i:T)oken|(?-i:C)redentials?";
+pub(super) const EXTRA: &str =
+    r"passphrase|[_-]pass|stripe_key|encryption_key|(?-i:\bTOKEN_[A-Z0-9_]+|\b[A-Z][A-Z0-9_]*_KEY)";
 static SENSITIVE_NAME: LazyLock<Regex> = LazyLock::new(|| re(&format!(r"(?i)(?:{SENSITIVE})\z")));
+static EXTRA_NAME: LazyLock<Regex> = LazyLock::new(|| re(&format!(r"(?i)(?:{EXTRA})\z")));
+
+enum Rule {
+    Keep,
+    Hide,
+    Inspect,
+}
+
+fn rule(name: &str) -> Rule {
+    if SENSITIVE_NAME.is_match(name) {
+        return Rule::Hide;
+    }
+    if !EXTRA_NAME.is_match(name)
+        || matches!(name, "TOKEN_COUNT" | "TOKEN_LIMIT" | "TOKEN_BUDGET" | "TOKEN_USAGE" | "TOKEN_TYPE")
+        || ["PRIMARY_KEY", "FOREIGN_KEY", "SORT_KEY", "PUBLIC_KEY"]
+            .iter()
+            .any(|key| name.strip_suffix(key).is_some_and(|p| p.is_empty() || p.ends_with('_')))
+    {
+        return Rule::Keep;
+    }
+    if name.ends_with("_KEY") && !name.ends_with("STRIPE_KEY") && !name.ends_with("ENCRYPTION_KEY") {
+        Rule::Inspect
+    } else {
+        Rule::Hide
+    }
+}
+
+// An arbitrary NAME_KEY can be a normal field identifier. Require at least
+// twelve characters including letters and digits, or a long mixed-case key.
+fn opaque(value: &str) -> bool {
+    if value.len() < 12 || value.contains(char::is_whitespace) {
+        return false;
+    }
+    let bytes = value.as_bytes();
+    (bytes.iter().any(u8::is_ascii_digit) && bytes.iter().any(u8::is_ascii_alphabetic))
+        || (bytes.len() >= 24 && bytes.iter().any(u8::is_ascii_lowercase) && bytes.iter().any(u8::is_ascii_uppercase))
+}
 
 // JSON historically also protects longer field names such as password_hash.
 // Preserve that additional coverage without treating source identifiers as assignments.
-pub(super) fn sensitive_field(name: &str) -> bool {
+pub(super) fn sensitive_field(name: &str, value: &str) -> bool {
     static EMBEDDED: LazyLock<Regex> =
         LazyLock::new(|| re("(?i)password|secret|api_key|apikey|authorization|access_token"));
-    SENSITIVE_NAME.is_match(name) || EMBEDDED.is_match(name)
+    if EMBEDDED.is_match(name) || SENSITIVE_NAME.is_match(name) {
+        return true;
+    }
+    match rule(name) {
+        Rule::Keep => false,
+        Rule::Hide => !is_reference(value),
+        Rule::Inspect => !is_reference(value) && opaque(value),
+    }
 }
 
 /// Shorter values are left alone, as they are more often something else.
@@ -51,8 +96,9 @@ fn near(s: &str, most: usize) -> &str {
 fn re(s: &str) -> Regex {
     Regex::new(s).expect("static pattern")
 }
-static NAME: LazyLock<Regex> =
-    LazyLock::new(|| re(&format!(r#"(?i)\b([a-z0-9_\-]*(?:{SENSITIVE}))((?:\\*["'])?\s*)(:=|=>|={{1,3}}|:)(\s*)"#)));
+static NAME: LazyLock<Regex> = LazyLock::new(|| {
+    re(&format!(r#"(?i)\b([a-z0-9_\-]*(?:{SENSITIVE}|{EXTRA}))((?:\\*["'])?\s*)(:=|=>|={{1,3}}|:)(\s*)"#))
+});
 static SAYS_SO: LazyLock<Regex> = LazyLock::new(|| re(&format!("(?i){SENSITIVE}")));
 static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
     re(&format!(
@@ -96,6 +142,7 @@ static LOOKS_UP: LazyLock<Regex> = LazyLock::new(|| {
 /// The parts of a text that hold such values, in order and apart.
 pub fn values(text: &str) -> Vec<Range<usize>> {
     let mut all = vec![];
+    let mut inspect = vec![];
     let mut from = 0;
     let work = Work(Cell::new((1 << 20) + 16 * text.len()));
     while let Some(c) = NAME.captures_at(text, from) {
@@ -105,7 +152,14 @@ pub fn values(text: &str) -> Vec<Range<usize>> {
         let lead = &text[..c.get(1).map_or(0, |m| m.start())];
         let lead = lead.rsplit('\n').next().unwrap_or("");
         let at = Assignment { name: part(1), before: part(2), op: part(3), after: part(4), quote, lead, work: &work };
-        at.hidden(text, from, &mut all);
+        match rule(at.name) {
+            Rule::Keep => continue,
+            Rule::Hide => at.hidden(text, from, &mut all),
+            Rule::Inspect => {
+                at.hidden(text, from, &mut inspect);
+                all.extend(inspect.drain(..).filter(|r| opaque(&text[r.clone()])));
+            }
+        }
         if work.over() {
             // No ordinary text needs this much. What follows was not looked at.
             push(from..text.len(), &mut all);
