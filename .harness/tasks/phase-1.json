@@ -1610,7 +1610,11 @@
       "crates/core/src/redact.rs::long_lines_take_no_longer_than_they_must",
       "crates/providers/tests/limits.rs::a_fallback_that_cannot_answer_ends_nothing",
       "crates/providers/src/sse.rs::signs_of_life_are_no_answer",
-      "crates/core/src/redact.rs::any_cut_of_a_text_can_be_read"
+      "crates/core/src/redact.rs::any_cut_of_a_text_can_be_read",
+      "crates/core/src/redact.rs::assigned_tokens_and_credentials",
+      "crates/core/src/redact.rs::token_usage_types_and_non_secret_keys",
+      "crates/agent/tests/files.rs::editing_around_a_token_preserves_its_value",
+      "crates/app/tests/person.rs::assigned_tokens_stay_out_of_requests_output_and_storage"
     ],
     "verify": [
       "cargo xtask test",

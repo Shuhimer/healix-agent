@@ -116,10 +116,7 @@ pub fn redact_json(value: &serde_json::Value) -> serde_json::Value {
         Value::Object(o) => Value::Object(
             o.iter()
                 .map(|(k, v)| {
-                    let kl = k.to_ascii_lowercase();
-                    let sensitive = ["password", "secret", "api_key", "apikey", "authorization", "access_token"]
-                        .iter()
-                        .any(|s| kl.contains(s));
+                    let sensitive = assigned::sensitive_field(k);
                     let v = if sensitive && v.is_string() { Value::String(MASK.into()) } else { redact_json(v) };
                     (k.clone(), v)
                 })
@@ -313,6 +310,98 @@ mod tests {
             let (a, b) = (redact(&s[..i]), redact(&s[i..]));
             assert!(!a.contains("가나다라\""), "{a}");
             redact(&format!("{b}{a}"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod token_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn assigned_tokens_and_credentials() {
+        let mut missed = vec![];
+        for key in [
+            "API_TOKEN",
+            "GITHUB_TOKEN",
+            "NPM_TOKEN",
+            "SLACK_BOT_TOKEN",
+            "TOKEN",
+            "MY_TOKEN",
+            "refresh_token",
+            "token",
+            "botToken",
+            "bot-TokEN",
+            "SERVICE_KEY",
+            "credential",
+            "CREDENTIALS",
+            "clientCredentials",
+            "access_token",
+            "auth_token",
+            "DB_PASSWORD",
+            "APP_SECRET",
+            "API_KEY",
+            "PRIVATE_KEY",
+            "passwd",
+        ] {
+            for input in [
+                format!("{key}=fake987654"),
+                format!("{key}: fake987654"),
+                format!("'{key}': 'fake987654'"),
+                format!(r#""{key}": "fake987654""#),
+                format!(r#"{key} = "fake987654""#),
+            ] {
+                if redact(&input).contains("fake987654") {
+                    missed.push(input);
+                }
+            }
+            if redact_json(&json!([{(key):"fake987654"}]))[0][key] != MASK {
+                missed.push(format!("json {key}"));
+            }
+        }
+        assert!(missed.is_empty(), "{missed:?}");
+        for s in ["ghp_abcdefghijklmnopqrstuv", "sk-abcdefghijklmnopqrstu"] {
+            assert_eq!(redact(s), MASK);
+        }
+    }
+
+    #[test]
+    fn token_usage_types_and_non_secret_keys() {
+        for s in [
+            "max_tokens=4096",
+            "tokens used: 1234",
+            "input_tokens=8912",
+            "token_count=1234",
+            "tokenizer=example",
+            "token: String",
+            "token: str",
+            "let token = next_token()?",
+            "process.env.GITHUB_TOKEN",
+            "${GITHUB_TOKEN}",
+            "${{ secrets.GITHUB_TOKEN }}",
+            "token = process.env.GITHUB_TOKEN",
+            "TOKEN=${GITHUB_TOKEN}",
+            "token: ${{ secrets.GITHUB_TOKEN }}",
+        ] {
+            assert_eq!(redact(s), s);
+        }
+        // A key can name an index, order or field. Only explicit credential key families qualify.
+        for name in [
+            "PRIMARY_KEY",
+            "FOREIGN_KEY",
+            "SORT_KEY",
+            "key",
+            "tokenizer",
+            "token_count",
+            "max_tokens",
+            "input_tokens",
+            "notatoken",
+        ] {
+            let s = format!("{name}=value");
+            assert_eq!(redact(&s), s);
+            let v = json!({(name):"value"});
+            assert_eq!(redact_json(&v), v);
         }
     }
 }

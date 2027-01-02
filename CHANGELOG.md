@@ -5,6 +5,12 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Security
+
+- Mask assigned tokens, credentials and service keys in text and structured data.
+  Earlier conversations, exports and backups may still contain exposed values.
+  Rotate affected tokens and credentials. Existing records are unchanged.
+
 ## [0.1.9] - 2027-01-02
 
 ### Changed
